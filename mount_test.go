@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/fstest"
 
@@ -253,6 +254,50 @@ func TestIOFSMountWritesThroughStandardMethods(t *testing.T) {
 		t.Errorf("file renamed while open holds %q", got)
 	}
 	sh(t, vm, "rm /work/renamed.txt && test ! -e /work/renamed.txt")
+}
+
+type syncMemFS struct {
+	*memFS
+	syncMu  sync.Mutex
+	synced  []string
+	syncErr map[string]error
+}
+
+func (s *syncMemFS) Sync(name string) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.synced = append(s.synced, name)
+	if err := s.syncErr[name]; err != nil {
+		return err
+	}
+	return nil
+}
+
+func TestIOFSMountSync(t *testing.T) {
+	fsys := &syncMemFS{
+		memFS:   &memFS{files: fstest.MapFS{}},
+		syncErr: map[string]error{"fail.bin": syscall.EIO},
+	}
+	vm := boot(t, linux.Config{Mounts: []linux.Mount{{Path: "/work", FS: fsys}}})
+
+	sh(t, vm, "dd if=/dev/zero of=/work/ok.bin bs=16 count=1 conv=fsync 2>/dev/null")
+	fsys.syncMu.Lock()
+	got := append([]string(nil), fsys.synced...)
+	fsys.syncMu.Unlock()
+	if !strings.Contains(strings.Join(got, ","), "ok.bin") {
+		t.Fatalf("Sync was not called for ok.bin; synced=%v", got)
+	}
+
+	res, err := vm.Exec(context.Background(), "sh", "-c", "dd if=/dev/zero of=/work/fail.bin bs=16 count=1 conv=fsync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit when Sync returns EIO, got exit 0 (stderr=%q)", res.Stderr)
+	}
+	if !strings.Contains(res.Stderr, "I/O error") {
+		t.Errorf("expected I/O error in stderr, got %q", res.Stderr)
+	}
 }
 
 func TestMountPolicyIsValidatedBeforeBoot(t *testing.T) {

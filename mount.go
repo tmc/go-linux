@@ -45,11 +45,13 @@ type Mount struct {
 	//	Link(oldname, newname string) error
 	//	Chmod(name string, mode fs.FileMode) error
 	//	Chtimes(name string, atime, mtime time.Time) error
+	//	Sync(name string) error
 	//
 	// A change without its method fails in the guest with a read-only
-	// file system error, except that a change of mode or times is
-	// accepted without effect. Chtimes is called as os.Chtimes is: a
-	// zero time.Time leaves that time as it is. WriteFile replaces a whole file, so a
+	// file system error, except that a change of mode or times or a Sync
+	// is accepted without effect. Chtimes is called as os.Chtimes is: a
+	// zero time.Time leaves that time as it is. Sync is called when the
+	// guest calls fsync or fdatasync on a file or directory. WriteFile replaces a whole file, so a
 	// file the guest has open for writing is held in the host's memory
 	// (256 MiB for all open files of a mount) and written out whole at
 	// each write: HostDir has neither cost.

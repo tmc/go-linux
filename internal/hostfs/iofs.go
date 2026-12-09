@@ -40,6 +40,9 @@ type (
 	chtimesFS interface {
 		Chtimes(name string, atime, mtime time.Time) error
 	}
+	syncFS interface {
+		Sync(name string) error
+	}
 )
 
 // MaxBufferedBytes bounds the content of the files the guest has open
@@ -65,6 +68,7 @@ const MaxBufferedBytes = 256 << 20
 //	Link(oldname, newname string) error
 //	Chmod(name string, mode fs.FileMode) error
 //	Chtimes(name string, atime, mtime time.Time) error
+//	Sync(name string) error
 //
 // A change without its method fails with EROFS (a symbolic link with
 // EOPNOTSUPP, a hard link with EPERM), except that a change of mode or
@@ -329,6 +333,13 @@ func (s *ioFS) SetAttr(path string, attr p9.SetAttr) error {
 
 func (s *ioFS) StatFS() (p9.StatFS, error) { return p9.StatFS{}, nil }
 
+func (s *ioFS) Sync(path string) error {
+	if syncer, ok := s.fsys.(syncFS); ok {
+		return syncer.Sync(rel(path))
+	}
+	return nil
+}
+
 // bufferedFile is one open of a file open for writing.
 type bufferedFile struct {
 	fs  *ioFS
@@ -419,7 +430,19 @@ func (f *bufferedFile) Stat() (p9.Attr, error) {
 	return a, nil
 }
 
-func (f *bufferedFile) Sync() error { return nil }
+func (f *bufferedFile) Sync() error {
+	syncer, ok := f.fs.fsys.(syncFS)
+	if !ok {
+		return nil
+	}
+	f.fs.mu.Lock()
+	name := f.buf.name
+	f.fs.mu.Unlock()
+	if name == "" {
+		return nil
+	}
+	return syncer.Sync(name)
+}
 
 func (f *bufferedFile) Close() error {
 	f.fs.mu.Lock()
@@ -490,7 +513,12 @@ func readFull(f io.Reader, p []byte) (int, error) {
 
 func (r *readFile) WriteAt([]byte, int64) (int, error) { return 0, p9.EBADF }
 func (r *readFile) Truncate(uint64) error              { return p9.EBADF }
-func (r *readFile) Sync() error                        { return nil }
+func (r *readFile) Sync() error {
+	if syncer, ok := r.fsys.(syncFS); ok {
+		return syncer.Sync(r.name)
+	}
+	return nil
+}
 
 func (r *readFile) Stat() (p9.Attr, error) {
 	r.mu.Lock()
