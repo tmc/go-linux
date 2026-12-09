@@ -144,9 +144,11 @@ func (s *Snapshot) MemoryBytes() uint64 { return s.kernel.MemoryBytes }
 // ran when it was taken ends in the restored machine with exit code
 // 126.
 //
-// The restored guest's wall clock is the host's and its random number
-// generator is reseeded, so two machines restored from one Snapshot do
-// not share their random numbers.
+// The restored guest's wall clock is the host's (or System.Clock when
+// set) and its random number generator is reseeded (from System.Seed
+// when System.Deterministic is true or System.Seed is non-zero,
+// otherwise from crypto/rand), so two machines restored from one
+// Snapshot do not share their random numbers unless configured to.
 func Restore(s *Snapshot, config Config) (*Machine, error) {
 	return boot(config, s, hostEgress)
 }

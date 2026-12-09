@@ -78,6 +78,12 @@ func newWASI(k *Kernel) *wasi {
 
 func (w *wasi) clockNs(id uint32) uint64 {
 	if id == clockRealtime {
+		if w.k.cfg.Clock != nil {
+			return uint64(w.k.cfg.Clock().UnixNano())
+		}
+		if w.k.cfg.Deterministic {
+			return detEpochNs + w.k.monotonicNs()
+		}
 		return uint64(time.Now().UnixNano())
 	}
 	return w.k.monotonicNs()
@@ -140,6 +146,10 @@ func (w *wasi) Clock_time_get(m *base.Module, id int32, _ int64, out int32) int3
 
 func (w *wasi) Random_get(m *base.Module, buf, n int32) int32 {
 	p := uint32(buf)
+	if w.k.rng != nil {
+		w.k.rng.Read(m.Memory[p : p+uint32(n)])
+		return errnoSuccess
+	}
 	if _, err := rand.Read(m.Memory[p : p+uint32(n)]); err != nil {
 		panic(err)
 	}
@@ -404,7 +414,11 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 		if s.tag != eventClock {
 			continue
 		}
-		wait := time.Duration(s.deadline - w.clockNs(s.clock))
+		now := w.clockNs(s.clock)
+		var wait time.Duration
+		if s.deadline > now {
+			wait = time.Duration(s.deadline - now)
+		}
 		if !bounded || wait < earliest {
 			earliest, bounded = wait, true
 		}
@@ -416,6 +430,9 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 	}
 	select {
 	case <-timeout:
+		if w.k.cfg.Deterministic && earliest > 0 {
+			w.k.vclock.Add(uint64(earliest))
+		}
 	case <-w.k.wake:
 	case <-w.k.done:
 		panic(stackDropped{})

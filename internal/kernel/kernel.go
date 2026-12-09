@@ -5,9 +5,11 @@ package kernel
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +51,16 @@ type Config struct {
 	// jit.go). It takes effect only where package jit runs: arm64 on
 	// Linux and macOS, in a process that may map memory executable.
 	JIT bool
+	// Deterministic replaces the host's entropy with a PRNG seeded from
+	// Seed and advances the monotonic clock deterministically.
+	Deterministic bool
+	// Seed seeds the deterministic PRNG when Deterministic is true or
+	// Seed is non-zero.
+	Seed int64
+	// Clock supplies the guest's wall-clock time (CLOCK_REALTIME). Nil
+	// uses a fixed epoch plus the monotonic clock when Deterministic is
+	// true, or time.Now otherwise.
+	Clock func() time.Time
 }
 
 // ExitKind says how a kernel run ended.
@@ -82,6 +94,12 @@ type Kernel struct {
 	entry func(*base.Module)
 	// start is the host time of the kernel's monotonic clock's zero.
 	start time.Time
+	// vclock is the virtual monotonic clock in nanoseconds when
+	// cfg.Deterministic is set.
+	vclock atomic.Uint64
+	// rng is the seeded PRNG used by Random_get when cfg.Deterministic
+	// is set or cfg.Seed is non-zero.
+	rng *rand.ChaCha8
 
 	wasi  *wasi
 	tasks *tasks
@@ -154,6 +172,11 @@ func New(cfg Config) (*Kernel, error) {
 		done:      make(chan struct{}),
 		wake:      make(chan struct{}, 1),
 		snapshots: make(chan *snapshotRequest, 1),
+	}
+	if cfg.Deterministic || cfg.Seed != 0 {
+		var key [32]byte
+		binary.LittleEndian.PutUint64(key[:], uint64(cfg.Seed))
+		k.rng = rand.NewChaCha8(key)
 	}
 	k.wasi = newWASI(k)
 	k.tasks = newTasks(k)
@@ -299,8 +322,19 @@ func (k *Kernel) exited() bool {
 // monotonicNs is the kernel's monotonic clock: nanoseconds since the
 // instance was made.
 func (k *Kernel) monotonicNs() uint64 {
+	if k.cfg.Deterministic {
+		return k.vclock.Add(detStepNs)
+	}
 	return uint64(time.Since(k.start))
 }
+
+const (
+	// detStepNs is how far the virtual monotonic clock advances per read.
+	detStepNs = 20_000
+	// detEpochNs is the default wall-clock base (2027-01-15T08:00:00Z)
+	// when Deterministic is set without a custom Clock.
+	detEpochNs = 1_800_000_000_000_000_000
+)
 
 var errTrap = errors.New("kernel: trap")
 

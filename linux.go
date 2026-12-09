@@ -63,7 +63,9 @@ type Config struct {
 
 // SystemConfig is how the guest's system is set up when it boots: for
 // the whole machine, from its boot on. A machine restored from a
-// snapshot keeps the settings of the one the snapshot was taken of.
+// snapshot keeps the settings of the one the snapshot was taken of,
+// except for Deterministic, Seed and Clock, which apply to Restore as
+// well.
 type SystemConfig struct {
 	// RandomizeAddresses lays out each process's address space anew
 	// (Linux's address space layout randomization). It is off by
@@ -74,6 +76,19 @@ type SystemConfig struct {
 	// from their input (not of the sandbox: the guest reaches nothing of
 	// the host either way).
 	RandomizeAddresses bool
+	// Deterministic replaces the host's entropy with a PRNG seeded from
+	// Seed and advances the guest's monotonic clock deterministically.
+	// On Restore, the restored guest reseeds its PRNG from Seed instead
+	// of crypto/rand.
+	Deterministic bool
+	// Seed seeds the deterministic PRNG when Deterministic is true or
+	// when Seed is non-zero.
+	Seed int64
+	// Clock supplies the guest's wall-clock time (CLOCK_REALTIME). When
+	// nil and Deterministic is true, the wall clock starts from a fixed
+	// epoch plus the guest's monotonic clock; otherwise it reads
+	// time.Now.
+	Clock func() time.Time
 }
 
 // CPUConfig is how the guest's emulated processor runs.
@@ -317,6 +332,9 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 		MemoryBytes:        config.Limits.MemoryBytes,
 		JIT:                config.CPU.JIT,
 		RandomizeAddresses: config.System.RandomizeAddresses,
+		Deterministic:      config.System.Deterministic,
+		Seed:               config.System.Seed,
+		Clock:              config.System.Clock,
 	}
 	if cfg.MemoryBytes == 0 && snapshot == nil {
 		cfg.MemoryBytes = DefaultMemoryBytes
