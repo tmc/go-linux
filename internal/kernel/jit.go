@@ -137,9 +137,17 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 		h.stats.Freed++
 	}
 	s.code = code
-	m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
-		return h.call(code, m, x, cpu, irqp, jl)
-	})
+	if onBlock := h.k.cfg.OnBlock; onBlock != nil {
+		id := fnv64a(module)
+		m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
+			onBlock(id)
+			return h.call(code, m, x, cpu, irqp, jl)
+		})
+	} else {
+		m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
+			return h.call(code, m, x, cpu, irqp, jl)
+		})
+	}
 	h.stats.Compiled++
 	h.stats.Live = len(h.slots)
 	h.stats.WasmBytes += len(module)
@@ -209,4 +217,13 @@ func (h *jitHost) release() {
 // from the kernel's own goroutines.
 func (k *Kernel) JITStats() JITStats {
 	return k.jit.stats
+}
+
+func fnv64a(b []byte) uint64 {
+	var h uint64 = 14695981039346656037
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return h
 }

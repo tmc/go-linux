@@ -51,6 +51,9 @@ type Config struct {
 	// jit.go). It takes effect only where package jit runs: arm64 on
 	// Linux and macOS, in a process that may map memory executable.
 	JIT bool
+	// OnBlock, if non-nil and JIT is enabled, is called on each entry
+	// into a JIT-compiled guest block with a 64-bit hash of the block.
+	OnBlock func(id uint64)
 	// Deterministic replaces the host's entropy with a PRNG seeded from
 	// Seed and advances the monotonic clock deterministically.
 	Deterministic bool

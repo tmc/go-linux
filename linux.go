@@ -105,6 +105,11 @@ type CPUConfig struct {
 	// macOS, in a process that may map memory executable; elsewhere the
 	// processor stays on its interpreter.
 	JIT bool
+	// OnBlock, if non-nil and JIT is enabled, is called before each
+	// execution of a JIT-compiled guest code block with a 64-bit hash
+	// identifying that compiled block. Cold interpreted blocks are not
+	// reported. Nil incurs no overhead.
+	OnBlock func(id uint64)
 }
 
 // NetworkConfig is the network access of a machine: allow rules and
@@ -331,6 +336,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
 		JIT:                config.CPU.JIT,
+		OnBlock:            config.CPU.OnBlock,
 		RandomizeAddresses: config.System.RandomizeAddresses,
 		Deterministic:      config.System.Deterministic,
 		Seed:               config.System.Seed,

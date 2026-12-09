@@ -3,6 +3,7 @@ package linux_test
 import (
 	"context"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,5 +71,63 @@ func TestGuestJITMatchesInterpreter(t *testing.T) {
 		if want[i].ExitCode != 0 || want[i].Stdout == "" {
 			t.Errorf("%s: %+v", w.name, want[i])
 		}
+	}
+}
+
+func TestGuestJITOnBlock(t *testing.T) {
+	nativeCode(t)
+	var (
+		mu     sync.Mutex
+		blocks = map[uint64]int{}
+	)
+	vm := boot(t, linux.Config{
+		CPU: linux.CPUConfig{
+			JIT: true,
+			OnBlock: func(id uint64) {
+				mu.Lock()
+				blocks[id]++
+				mu.Unlock()
+			},
+		},
+	})
+	snapshotBlocks := func() map[uint64]int {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[uint64]int, len(blocks))
+		for k, v := range blocks {
+			out[k] = v
+		}
+		clear(blocks)
+		return out
+	}
+
+	// Clear any blocks hit during boot.
+	snapshotBlocks()
+
+	if res, err := vm.Exec(context.Background(), "sh", "-c", "dd if=/dev/zero bs=64k count=16 2>/dev/null | sha256sum"); err != nil || res.ExitCode != 0 {
+		t.Fatalf("sha256: %+v, %v", res, err)
+	}
+	shaBlocks := snapshotBlocks()
+
+	if res, err := vm.Exec(context.Background(), "sh", "-c", "seq 1 20000 | gzip -c | wc -c"); err != nil || res.ExitCode != 0 {
+		t.Fatalf("gzip: %+v, %v", res, err)
+	}
+	gzipBlocks := snapshotBlocks()
+
+	if len(shaBlocks) == 0 {
+		t.Fatalf("sha256 observed 0 JIT blocks")
+	}
+	if len(gzipBlocks) == 0 {
+		t.Fatalf("gzip observed 0 JIT blocks")
+	}
+	var unique int
+	for id := range gzipBlocks {
+		if _, ok := shaBlocks[id]; !ok {
+			unique++
+		}
+	}
+	t.Logf("sha256=%d distinct blocks, gzip=%d distinct blocks, gzip-only=%d", len(shaBlocks), len(gzipBlocks), unique)
+	if unique == 0 {
+		t.Fatalf("expected gzip to execute JIT blocks distinct from sha256")
 	}
 }
