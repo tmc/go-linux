@@ -43,12 +43,23 @@ import (
 // machines resolve and connect to, and Dial connects this process to a
 // machine, or to such a server, by name.
 type Network struct {
+	// Intercept, if non-nil, wraps or refuses every connection made
+	// between members of the network (machine-to-machine,
+	// machine-to-service, and host Network.Dial with from == "").
+	// from and to are the member names, network is "tcp" or "udp",
+	// addr is "to:port", and dial establishes the underlying
+	// connection. Set Intercept before dialing on the network.
+	Intercept func(ctx context.Context, from, to, network, addr string, dial func(context.Context) (stdnet.Conn, error)) (stdnet.Conn, error)
+
 	mu sync.Mutex
 	// members are the machines and the servers of this process by
 	// name, each with the address its name resolves to; assigned counts
 	// the addresses given out.
 	members  map[string]member
 	assigned uint32
+	// conns are the live connections carried across the network,
+	// tracked so Disconnect and Sever can close them.
+	conns map[*trackedConn]struct{}
 }
 
 // member is a machine, or the listeners of servers of this process by
@@ -122,7 +133,8 @@ func (n *Network) join(name string, disconnected bool, vm *Machine) error {
 
 // Disconnect takes a machine of the network off it for a while, as
 // docker does a container that stops: its name and aliases resolve no
-// more, and nothing on the network reaches its address, until Connect
+// more, nothing on the network reaches its address, and active
+// connections to or from it on the network are closed, until Connect
 // puts it back. It keeps its name and address meanwhile, and its own
 // programs still reach the network.
 func (n *Network) Disconnect(vm *Machine) error { return n.setConnected(vm, false) }
@@ -132,17 +144,117 @@ func (n *Network) Disconnect(vm *Machine) error { return n.setConnected(vm, fals
 // start.
 func (n *Network) Connect(vm *Machine) error { return n.setConnected(vm, true) }
 
+// Sever closes every live connection on the network to or from vm,
+// leaving vm connected for new dials, and returns how many connections
+// were closed.
+func (n *Network) Sever(vm *Machine) int {
+	n.mu.Lock()
+	var name string
+	for k, m := range n.members {
+		if vm != nil && m.vm == vm {
+			name = k
+			break
+		}
+	}
+	n.mu.Unlock()
+	if name == "" {
+		return 0
+	}
+	return n.severName(name)
+}
+
 func (n *Network) setConnected(vm *Machine, connected bool) error {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	var found string
 	for name, m := range n.members {
 		if vm != nil && m.vm == vm {
 			m.disconnected = !connected
 			n.members[name] = m
-			return nil
+			found = name
+			break
 		}
 	}
-	return errors.New("linux: the machine is not on the network")
+	n.mu.Unlock()
+	if found == "" {
+		return errors.New("linux: the machine is not on the network")
+	}
+	if !connected {
+		n.severName(found)
+	}
+	return nil
+}
+
+func (n *Network) severName(name string) int {
+	n.mu.Lock()
+	var victims []*trackedConn
+	for c := range n.conns {
+		if c.from == name || c.to == name {
+			delete(n.conns, c)
+			victims = append(victims, c)
+		}
+	}
+	n.mu.Unlock()
+	for _, c := range victims {
+		c.Close() //nolint:errcheck // best-effort severance
+	}
+	return len(victims)
+}
+
+func (n *Network) track(from, to string, c stdnet.Conn) stdnet.Conn {
+	tc := &trackedConn{Conn: c, network: n, from: from, to: to}
+	n.mu.Lock()
+	if n.conns == nil {
+		n.conns = map[*trackedConn]struct{}{}
+	}
+	n.conns[tc] = struct{}{}
+	n.mu.Unlock()
+	return tc
+}
+
+func (n *Network) untrack(c *trackedConn) {
+	n.mu.Lock()
+	delete(n.conns, c)
+	n.mu.Unlock()
+}
+
+func (n *Network) dialMember(ctx context.Context, from, to, network, addr string, dial func(context.Context) (stdnet.Conn, error)) (stdnet.Conn, error) {
+	var (
+		c   stdnet.Conn
+		err error
+	)
+	if n.Intercept != nil {
+		c, err = n.Intercept(ctx, from, to, network, addr, dial)
+	} else {
+		c, err = dial(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return n.track(from, to, c), nil
+}
+
+type trackedConn struct {
+	stdnet.Conn
+	network *Network
+	from    string
+	to      string
+	once    sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		c.network.untrack(c)
+		err = c.Conn.Close()
+	})
+	return err
+}
+
+func (c *trackedConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
 }
 
 // assign gives out the next address of the range, the range's own left
@@ -217,16 +329,24 @@ func (n *Network) Dial(ctx context.Context, network, address string) (stdnet.Con
 	if err != nil {
 		return nil, err
 	}
-	m, ok := n.memberNamed(host)
+	m, toName, ok := n.memberNamed(host)
+	var dial func(context.Context) (stdnet.Conn, error)
 	switch {
 	case !ok:
 		return nil, fmt.Errorf("linux: the network has no member named %q", host)
 	case m.vm != nil:
-		return m.vm.Dial(ctx, network, stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
+		target := stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
+		dial = func(ctx context.Context) (stdnet.Conn, error) {
+			return m.vm.Dial(ctx, network, target)
+		}
 	case network != "tcp":
 		return nil, fmt.Errorf("linux: a network carries tcp to the servers of the process, not %q", network)
+	default:
+		dial = func(ctx context.Context) (stdnet.Conn, error) {
+			return n.connectService(ctx, m, port, &stdnet.TCPAddr{})
+		}
 	}
-	return n.connectService(ctx, m, port, &stdnet.TCPAddr{})
+	return n.dialMember(ctx, "", toName, network, stdnet.JoinHostPort(toName, strconv.Itoa(int(port))), dial)
 }
 
 // connectService connects to the server of member m at port, as from
@@ -378,11 +498,16 @@ func (c *pipeConn) SetWriteDeadline(t time.Time) error { return c.deadline(c.w.S
 // leave takes a machine off the network.
 func (n *Network) leave(vm *Machine) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	var left []string
 	for name, m := range n.members {
 		if m.vm == vm {
 			delete(n.members, name)
+			left = append(left, name)
 		}
+	}
+	n.mu.Unlock()
+	for _, name := range left {
+		n.severName(name)
 	}
 }
 
@@ -430,30 +555,34 @@ func (n *Network) own(name string) (netip.Addr, bool) {
 }
 
 // memberNamed is the member of a name: of that name, or else the first
-// machine of that alias.
-func (n *Network) memberNamed(name string) (member, bool) {
+// machine of that alias, along with its canonical member name.
+func (n *Network) memberNamed(name string) (member, string, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	name = memberName(name)
 	if m, ok := n.members[name]; ok && !m.disconnected {
-		return m, true
+		return m, name, true
 	}
 	if held := n.holders(name); len(held) > 0 {
-		return held[0], true
-	}
-	return member{}, false
-}
-
-// at is the member of an address.
-func (n *Network) at(addr netip.Addr) (member, bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, m := range n.members {
-		if m.addr == addr && !m.disconnected {
-			return m, true
+		for k, m := range n.members {
+			if m.addr == held[0].addr {
+				return held[0], k, true
+			}
 		}
 	}
-	return member{}, false
+	return member{}, "", false
+}
+
+// at is the member of an address and its canonical member name.
+func (n *Network) at(addr netip.Addr) (member, string, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for name, m := range n.members {
+		if m.addr == addr && !m.disconnected {
+			return m, name, true
+		}
+	}
+	return member{}, "", false
 }
 
 // networkBackend is what carries the traffic of a machine on a
@@ -476,18 +605,27 @@ func (b *networkBackend) DialTCP(ctx context.Context, addr netip.AddrPort) (nets
 	if memberAddresses.Contains(addr.Addr()) {
 		// An address of the network is a member of it or nothing: it is
 		// never looked for outside.
-		m, ok := b.network.at(addr.Addr())
-		switch {
-		case !ok:
+		m, toName, ok := b.network.at(addr.Addr())
+		if !ok {
 			return nil, netstack.ErrDenied
-		case m.vm != nil:
-			return m.vm.Dial(ctx, "tcp", netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), addr.Port()).String())
 		}
-		var from stdnet.Addr = &stdnet.TCPAddr{}
-		if self, ok := b.network.own(b.name); ok {
-			from = &stdnet.TCPAddr{IP: self.AsSlice()}
+		var dial func(context.Context) (stdnet.Conn, error)
+		if m.vm != nil {
+			target := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), addr.Port()).String()
+			dial = func(ctx context.Context) (stdnet.Conn, error) {
+				return m.vm.Dial(ctx, "tcp", target)
+			}
+		} else {
+			var from stdnet.Addr = &stdnet.TCPAddr{}
+			if self, ok := b.network.own(b.name); ok {
+				from = &stdnet.TCPAddr{IP: self.AsSlice()}
+			}
+			dial = func(ctx context.Context) (stdnet.Conn, error) {
+				return b.network.connectService(ctx, m, addr.Port(), from)
+			}
 		}
-		return b.network.connectService(ctx, m, addr.Port(), from)
+		targetAddr := stdnet.JoinHostPort(toName, strconv.Itoa(int(addr.Port())))
+		return b.network.dialMember(ctx, memberName(b.name), toName, "tcp", targetAddr, dial)
 	}
 	return b.Backend.DialTCP(ctx, addr)
 }

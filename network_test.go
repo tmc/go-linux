@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -534,5 +535,156 @@ func TestNetworkNamesAreValidatedBeforeBoot(t *testing.T) {
 			closeNow(t, vm)
 			t.Errorf("%s: booted", name)
 		}
+	}
+}
+
+type countingConn struct {
+	stdnet.Conn
+	bytesRead *atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.bytesRead.Add(int64(n))
+	return n, err
+}
+
+func (c *countingConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
+}
+
+func TestNetworkInterceptAndSever(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		seen      []string
+		drop      atomic.Bool
+		bytesRead atomic.Int64
+		opened    = make(chan struct{}, 8)
+	)
+	network := &linux.Network{
+		Intercept: func(ctx context.Context, from, to, netw, addr string, dial func(context.Context) (stdnet.Conn, error)) (stdnet.Conn, error) {
+			mu.Lock()
+			seen = append(seen, fmt.Sprintf("%s->%s/%s/%s", from, to, netw, addr))
+			mu.Unlock()
+			if drop.Load() {
+				return nil, errors.New("injected partition")
+			}
+			c, err := dial(ctx)
+			if err != nil {
+				return nil, err
+			}
+			select {
+			case opened <- struct{}{}:
+			default:
+			}
+			return &countingConn{Conn: c, bytesRead: &bytesRead}, nil
+		},
+	}
+
+	srv := boot(t, linux.Config{Network: linux.NetworkConfig{Join: network, Name: "srv"}})
+	cli := boot(t, linux.Config{Network: linux.NetworkConfig{Join: network, Name: "cli"}})
+	serveInGuest(t, srv, 7000)
+
+	// 1. Normal inter-VM traffic flows through Intercept.
+	res, err := cli.Exec(context.Background(), "sh", "-c", "echo ping | nc -w 5 srv 7000")
+	if err != nil || res.Stdout != "guest heard: ping\n" {
+		t.Fatalf("normal inter-VM dial = %+v, %v", res, err)
+	}
+	mu.Lock()
+	gotSeen := append([]string(nil), seen...)
+	mu.Unlock()
+	if !slices.Contains(gotSeen, "cli->srv/tcp/srv:7000") {
+		t.Fatalf("Intercept did not observe cli->srv/tcp/srv:7000; seen=%v", gotSeen)
+	}
+	if bytesRead.Load() == 0 {
+		t.Fatalf("wrapped conn observed 0 bytes read")
+	}
+
+	// 2. Intercept can inject a dial fault/drop.
+	drop.Store(true)
+	fails(t, cli, "echo ping | nc -w 2 srv 7000", "heard")
+	drop.Store(false)
+
+	// 3. Disconnect severs an active long-lived TCP connection.
+	// Start a holding server on port 7001 in srv that keeps the socket open.
+	holdSrv := srv.Command("sh", "-c", "nc -lk -p 7001 -e sh -c 'echo ready; sleep 30'")
+	if err := holdSrv.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		holdSrv.Signal(linux.SIGKILL) //nolint:errcheck
+		holdSrv.Wait()                //nolint:errcheck
+	})
+	// Wait for port 7001 to listen.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.WaitFor(ctx, "tcp", "127.0.0.1:7001"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain any earlier opened signals.
+	for len(opened) > 0 {
+		<-opened
+	}
+
+	// Open a long-lived connection from cli -> srv:7001.
+	var cliOut bytes.Buffer
+	holdCli := cli.Command("sh", "-c", "nc srv 7001")
+	holdCli.Stdout = &cliOut
+	if err := holdCli.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the intercepted connection is live.
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cli->srv:7001 connection")
+	}
+	// Give the server a moment to deliver "ready\n".
+	time.Sleep(100 * time.Millisecond)
+
+	// Disconnect must sever the live connection promptly (well under 30s).
+	if err := network.Disconnect(srv); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- holdCli.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		holdCli.Signal(linux.SIGKILL) //nolint:errcheck
+		t.Fatal("Disconnect did not sever active TCP connection within 5s")
+	}
+
+	// 4. Reconnect and verify Sever(vm) also severs an active connection.
+	if err := network.Connect(srv); err != nil {
+		t.Fatal(err)
+	}
+	for len(opened) > 0 {
+		<-opened
+	}
+	holdCli2 := cli.Command("sh", "-c", "nc srv 7001")
+	if err := holdCli2.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second cli->srv:7001 connection")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := network.Sever(srv); n < 1 {
+		t.Fatalf("Sever(srv) = %d, want >= 1", n)
+	}
+	done2 := make(chan error, 1)
+	go func() { done2 <- holdCli2.Wait() }()
+	select {
+	case <-done2:
+	case <-time.After(5 * time.Second):
+		holdCli2.Signal(linux.SIGKILL) //nolint:errcheck
+		t.Fatal("Sever did not sever active TCP connection within 5s")
 	}
 }
