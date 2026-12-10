@@ -196,6 +196,9 @@ func (vm *Machine) Reset(s *Snapshot) error {
 	if config.Image != nil {
 		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: config.Image, Size: config.Image.Size()})
 	}
+	for _, d := range config.Disks {
+		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: d.Reader, Writer: d.Writer, Size: d.Size})
+	}
 	mounts, err := resolveMounts(config.Mounts)
 	if err != nil {
 		return err

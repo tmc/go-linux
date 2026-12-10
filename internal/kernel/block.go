@@ -2,10 +2,18 @@ package kernel
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
+	"syscall"
 
 	"github.com/goccy/linuxwasm2go/base"
 )
+
+// Flusher is an optional interface implemented by a [Disk.Writer] to
+// receive guest REQ_OP_FLUSH barriers.
+type Flusher interface {
+	Flush() error
+}
 
 // Disk is one block device of the guest (/dev/wda, /dev/wdb, ... in the
 // order of Config.Disks).
@@ -13,7 +21,8 @@ type Disk struct {
 	// Reader holds the disk's content.
 	Reader io.ReaderAt
 	// Writer takes the guest's writes. Nil makes the disk read-only:
-	// the guest's writes fail.
+	// the guest's writes fail. If Writer also implements [Flusher],
+	// guest REQ_OP_FLUSH barriers call Flush.
 	Writer io.WriterAt
 	// Size is the disk's size in bytes, a multiple of 512.
 	Size int64
@@ -27,7 +36,8 @@ const (
 	blockOpWrite = 1
 	blockOpFlush = 2
 
-	blockFlagReadOnly = 1
+	blockFlagReadOnly   = 1
+	blockFlagWriteCache = 2
 
 	// struct kwblk_req of the kernel's block driver: dev u32, op u32,
 	// sector u64, bytes u64, nr_segs u32, status s32, then nr_segs of
@@ -41,9 +51,20 @@ const (
 	blockSegSize    = 16
 
 	eio        = -5
+	enospc     = -28
 	erofs      = -30
 	eopnotsupp = -95
 )
+
+func blockErrno(err error) int32 {
+	if errors.Is(err, syscall.ENOSPC) {
+		return enospc
+	}
+	if errors.Is(err, syscall.EROFS) {
+		return erofs
+	}
+	return eio
+}
 
 // guestBytes returns the n bytes of guest memory at addr, or false when
 // the range is not inside the guest's memory.
@@ -69,6 +90,8 @@ func (d *devices) Wasm_driver_block_info(m *base.Module, dev int32, info int64) 
 	var flags uint32
 	if disk.Writer == nil {
 		flags |= blockFlagReadOnly
+	} else if _, ok := disk.Writer.(Flusher); ok {
+		flags |= blockFlagWriteCache
 	}
 	binary.LittleEndian.PutUint64(out, uint64(disk.Size))
 	binary.LittleEndian.PutUint32(out[8:], flags)
@@ -95,7 +118,11 @@ func (d *devices) Wasm_driver_block_submit(m *base.Module, reqPtr int64) int32 {
 	}
 	disk := d.k.cfg.Disks[dev]
 	if op == blockOpFlush {
-		// Writes go straight to the Writer; there is no cache to flush.
+		if f, ok := disk.Writer.(Flusher); ok {
+			if err := f.Flush(); err != nil {
+				return blockErrno(err)
+			}
+		}
 		return 0
 	}
 	if op != blockOpRead && op != blockOpWrite {
@@ -126,7 +153,7 @@ func (d *devices) Wasm_driver_block_submit(m *base.Module, reqPtr int64) int32 {
 			_, err = disk.Writer.WriteAt(buf, offset)
 		}
 		if err != nil {
-			return eio
+			return blockErrno(err)
 		}
 		offset += int64(len(buf))
 	}
