@@ -1072,8 +1072,10 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 			}
 			return EBADF
 		}
+		// A write that fails part way answers what it wrote: the
+		// guest's next write gets the error.
 		n, err := f.file.WriteAt(data, int64(offset))
-		if err != nil {
+		if err != nil && n == 0 {
 			return err
 		}
 		w.u32(uint32(n))

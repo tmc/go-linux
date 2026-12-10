@@ -105,6 +105,8 @@ type File interface {
 	// ReadAt reads up to len(p) bytes at off. Fewer bytes without an
 	// error, or io.EOF, mean the end of the file.
 	ReadAt(p []byte, off int64) (int, error)
+	// WriteAt writes p at off. A write that fails after n > 0 bytes
+	// (a full file system) is answered as a short write of n.
 	WriteAt(p []byte, off int64) (int, error)
 	Stat() (Attr, error)
 	// Truncate sets the file's size.

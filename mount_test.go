@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -84,6 +85,46 @@ func TestHostDirMountReadsAndWritesTheHostDirectory(t *testing.T) {
 	sh(t, vm, "dd if=/dev/urandom of=/tmp/big bs=1024 count=3000 2>/dev/null && cp /tmp/big /mnt/host/big && cmp /tmp/big /mnt/host/big")
 	if fi, err := os.Stat(filepath.Join(root, "big")); err != nil || fi.Size() != 3000<<10 {
 		t.Errorf("large file on the host: %v, %v", fi, err)
+	}
+}
+
+// A guest that writes more than a HostDir's quota fills it to the byte
+// and gets ENOSPC: the host directory never holds more than the quota.
+// The quota is no multiple of a write, so the last write is cut short.
+func TestHostDirQuotaStopsAGuestWrite(t *testing.T) {
+	const quota = 64<<20 + 1000
+	root := t.TempDir()
+	dir := hostDir(t, root)
+	if err := dir.SetQuota(quota, 0); err != nil {
+		t.Fatal(err)
+	}
+	vm := boot(t, linux.Config{Mounts: []linux.Mount{{Path: "/work", FS: dir}}})
+
+	res, err := vm.Exec(context.Background(), "dd", "if=/dev/zero", "of=/work/big", "bs=1M", "count=300")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExitCode == 0 || !strings.Contains(res.Stderr, "No space left on device") {
+		t.Errorf("dd of 300 MiB into a 64 MiB quota: exit code %d, stderr %q; want ENOSPC", res.ExitCode, res.Stderr)
+	}
+	// The write that crosses the quota returns what fit.
+	if want := strconv.Itoa(quota) + " bytes"; !strings.Contains(res.Stderr, want) {
+		t.Errorf("dd: stderr %q; want it to have written %s", res.Stderr, want)
+	}
+	fi, err := os.Stat(filepath.Join(root, "big"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != quota {
+		t.Errorf("host file holds %d bytes; want the quota, %d", fi.Size(), quota)
+	}
+	// df sees the quota; a removal makes room again.
+	if got := sh(t, vm, "df -k /work | awk 'NR == 2 { print $2, $4 }'"); got != "65536 0\n" {
+		t.Errorf("df: %q, want a 65536 KiB file system with none free", got)
+	}
+	sh(t, vm, "rm /work/big && dd if=/dev/zero of=/work/small bs=1M count=8 2>/dev/null")
+	if fi, err := os.Stat(filepath.Join(root, "small")); err != nil || fi.Size() != 8<<20 {
+		t.Errorf("write after rm: %v, %v", fi, err)
 	}
 }
 

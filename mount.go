@@ -84,6 +84,23 @@ func (d *HostDir) Open(name string) (fs.File, error) { return d.dir.IOFS().Open(
 // Close releases the directory.
 func (d *HostDir) Close() error { return d.dir.Close() }
 
+// SetQuota limits what the directory holds to maxBytes bytes of regular
+// files and symbolic links and maxFiles names; zero is no limit. Sizes
+// are apparent sizes, so a sparse file counts whole, and what the
+// directory holds already counts. A change past the quota fails in the
+// guest as on a full file system (ENOSPC), and the guest's statfs (df)
+// reports the quota as the file system's size. The quota holds for
+// every machine that mounts the directory.
+//
+// Call SetQuota before the directory is mounted. Changes the host makes
+// to the directory itself are not counted.
+func (d *HostDir) SetQuota(maxBytes, maxFiles int64) error {
+	if err := d.dir.SetQuota(maxBytes, maxFiles); err != nil {
+		return fmt.Errorf("linux: quota of %s: %w", d.dir.Name(), err)
+	}
+	return nil
+}
+
 // resolvedMount is a Mount checked and ready to be served.
 type resolvedMount struct {
 	path     string
