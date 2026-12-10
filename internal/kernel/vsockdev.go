@@ -47,6 +47,12 @@ func (k *Kernel) ListenVsock(port uint32, accept func(*vsock.Conn)) error {
 	return err
 }
 
+// UnlistenVsock stops taking the guest's connections to an AF_VSOCK port
+// of the host. Connections already accepted stay.
+func (k *Kernel) UnlistenVsock(port uint32) {
+	k.vsock.host.Unlisten(port)
+}
+
 // Wasm_driver_vsock_init is the driver's probe: the guest's CID and the
 // largest packet the driver takes.
 func (d *devices) Wasm_driver_vsock_init(_ *base.Module, guestCID, maxPacket int32) int32 {
