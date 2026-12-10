@@ -113,8 +113,8 @@ type Kernel struct {
 	release sync.Once
 
 	// mappedMem, when non-nil, is a base.MapMemory reservation owned by
-	// this Kernel (used by Restore to skip initial data/BSS setup),
-	// released via base.UnmapMemory instead of linuxwasm2go.ReleaseMemory.
+	// this Kernel (used by Restore and in-place Reset), released via
+	// base.UnmapMemory instead of linuxwasm2go.ReleaseMemory.
 	mappedMem        []byte
 	mappedMemCleanup runtime.Cleanup
 
@@ -268,10 +268,12 @@ func (k *Kernel) Close() error {
 		// than when the garbage collector gets to the instance.
 		if k.mappedMem != nil {
 			k.mappedMemCleanup.Stop()
-			base.UnmapMemory(k.mappedMem) //nolint:errcheck // kernel is closing
+			k.mappedMemCleanup = runtime.Cleanup{}
+			mem := k.mappedMem
 			k.mappedMem = nil
-			k.mod.Memory = nil
-			k.mod.M = nil
+			k.mod.Memory, k.mod.MemReserve, k.mod.M = nil, nil, nil
+			k.mod.MemSize.Store(0)
+			base.UnmapMemory(mem) //nolint:errcheck // kernel is closing
 		} else {
 			linuxwasm2go.ReleaseMemory(k.mod)
 		}
@@ -282,6 +284,32 @@ func (k *Kernel) Close() error {
 		k.mod = nil
 	})
 	return nil
+}
+
+// stopAndTakeMappedMem stops the kernel like Close, releases its JIT
+// code, and if it owns a base.MapMemory reservation, detaches and
+// returns it so an in-place Reset can remap it without munmap+mmap.
+func (k *Kernel) stopAndTakeMappedMem() []byte {
+	k.exit(Result{Kind: ExitStopped})
+	k.mod.Interrupt()
+	k.starting.Lock()
+	k.starting.Unlock() //nolint:staticcheck // empty on purpose (SA2001): it waits for a Run that is starting
+	k.tasks.running.Wait()
+	var mem []byte
+	k.release.Do(func() {
+		if k.mappedMem != nil {
+			k.mappedMemCleanup.Stop()
+			k.mappedMemCleanup = runtime.Cleanup{}
+			mem = k.mappedMem
+			k.mappedMem = nil
+			k.mod.Memory, k.mod.MemReserve, k.mod.M = nil, nil, nil
+			k.mod.MemSize.Store(0)
+		} else {
+			linuxwasm2go.ReleaseMemory(k.mod)
+		}
+		k.jit.release()
+	})
+	return mem
 }
 
 // Done is closed once the kernel has exited, panicked or was stopped.
