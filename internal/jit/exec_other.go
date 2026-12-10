@@ -17,6 +17,11 @@ func (c *Code) Call(*Frame, []byte, [NumParams]int64, func()) (int64, error) {
 	return 0, ErrUnavailable
 }
 
+// Call4 is never reached: Load gives no Code.
+func (c *Code) Call4(*Frame, []byte, int64, int64, int64, int64, func()) (int64, error) {
+	return 0, ErrUnavailable
+}
+
 func selfTest() error { return ErrUnavailable }
 
 // ranChecked is never true: no code runs here.

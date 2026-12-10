@@ -838,13 +838,16 @@ type inst struct {
 
 // decodeInst decodes x if it is one of the compiler's forms with field
 // values defined on every arm64 processor.
+func errUndefinedInst(x uint32) error {
+	return fmt.Errorf("instruction %#08x is none of the compiler's forms", x)
+}
+
 func decodeInst(x uint32) (inst, error) {
 	in := inst{
 		sf: x>>31 == 1,
 		rd: reg(x & 31), rn: reg(x >> 5 & 31), rm: reg(x >> 16 & 31), ra: reg(x >> 10 & 31),
 	}
 	sext := func(v uint32, n uint) int { return int(int32(v<<(32-n)) >> (32 - n)) }
-	undefined := fmt.Errorf("instruction %#08x is none of the compiler's forms", x)
 	switch {
 	case x == encRET:
 		in.form = fRet
@@ -855,14 +858,14 @@ func decodeInst(x uint32) (inst, error) {
 	case x&0xff000010 == encBcond:
 		in.form, in.cond, in.target = fBcond, cond(x&15), sext(x>>5&0x7ffff, 19)
 		if in.cond > condLE {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x7e000000 == encCBZ:
 		in.form, in.target = fCbz, sext(x>>5&0x7ffff, 19)
 	case x&0x9f000000 == encADR:
 		off := sext(x>>5&0x7ffff<<2|x>>29&3, 21)
 		if off%4 != 0 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 		in.form, in.target = fAdr, off/4
 	case x&0x1f200000 == 0x0b000000:
@@ -870,7 +873,7 @@ func decodeInst(x uint32) (inst, error) {
 		in.sub, in.setsFlags = x>>30&1 == 1, x>>29&1 == 1
 		in.shift, in.amount = x>>22&3, x>>10&63
 		if in.shift == 3 || !in.sf && in.amount >= 32 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x1f800000 == 0x11000000:
 		in.form = fAddSubImm
@@ -883,18 +886,18 @@ func decodeInst(x uint32) (inst, error) {
 		in.form = fLogicReg
 		in.opc, in.shift, in.amount = x>>29&3, x>>22&3, x>>10&63
 		if !in.sf && in.amount >= 32 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x1f800000 == 0x12000000:
 		in.form = fLogicImm
 		in.opc = x >> 29 & 3
 		nBit := x >> 22 & 1
 		if !in.sf && nBit == 1 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 		v, ok := bitMask(nBit, x>>10&63, x>>16&63)
 		if !ok {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 		if !in.sf {
 			v &= 0xffffffff
@@ -907,46 +910,46 @@ func decodeInst(x uint32) (inst, error) {
 		in.form = fMoveWide
 		in.opc, in.hw, in.imm = x>>29&3, x>>21&3, uint64(x>>5&0xffff)
 		if in.opc == 1 || !in.sf && in.hw >= 2 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x1f800000 == 0x13000000:
 		in.form = fBitfield
 		in.opc = x >> 29 & 3
 		if in.opc == 3 || x>>22&1 != x>>31 || !in.sf && (x>>16&63 >= 32 || x>>10&63 >= 32) {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x1f800000 == 0x13800000:
 		in.form = fExtract
 		if x>>29&3 != 0 || x>>22&1 != x>>31 || x>>21&1 != 0 || !in.sf && x>>10&63 >= 32 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x5fe00000 == 0x1ac00000:
 		in.form = fDataProc2
 		if x>>29&1 != 0 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 		switch x >> 10 & 63 {
 		case 2, 3, 8, 9, 10, 11: // udiv, sdiv, lslv, lsrv, asrv, rorv
 		default:
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x5fe00000 == 0x5ac00000:
 		in.form = fDataProc1
 		op := x >> 10 & 63
 		if x>>29&1 != 0 || x>>16&31 != 0 || op > 5 || op == 3 && !in.sf { // rbit, rev16, rev32/rev, rev, clz, cls
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x1f000000 == 0x1b000000:
 		in.form = fDataProc3
 		if x>>29&3 != 0 || x>>21&7 != 0 { // madd, msub
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x1fe00000 == 0x1a800000:
 		in.form = fCsel
 		in.cond = cond(x >> 12 & 15)
 		in.selOp = x>>30&1<<1 | x>>10&3
 		if x>>29&1 != 0 || x>>11&1 != 0 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 	case x&0x7fe00c10 == encCCMPr:
 		in.form = fCcmp
@@ -957,12 +960,12 @@ func decodeInst(x uint32) (inst, error) {
 			in.form = fLdStReg
 			// The index is added as it is: lsl #0, never scaled.
 			if x>>13&7 != 3 || x>>12&1 != 0 {
-				return in, undefined
+				return in, errUndefinedInst(x)
 			}
 		}
 		size, opc := x>>30, x>>22&3
 		if x>>26&1 != 0 || size == 2 && opc == 3 || size == 3 && opc >= 2 {
-			return in, undefined
+			return in, errUndefinedInst(x)
 		}
 		in.size, in.load, in.opc = 1<<size, opc != 0, opc
 		if in.form == fLdStImm {
@@ -972,7 +975,7 @@ func decodeInst(x uint32) (inst, error) {
 			return in, fmt.Errorf("instruction %#08x uses sp", x)
 		}
 	default:
-		return in, undefined
+		return in, errUndefinedInst(x)
 	}
 	return in, nil
 }
