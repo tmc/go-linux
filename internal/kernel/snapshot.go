@@ -303,6 +303,9 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 		k.vsock.host.GuestReady(s.Vsock.GuestCID, s.Vsock.MaxPacket)
 	}
 	k.start = time.Now().Add(-time.Duration(s.MonotonicNs))
+	if k.cfg.Deterministic {
+		k.vclock.Store(s.MonotonicNs)
+	}
 	k.entry = linuxwasm2go.KwResume
 	return k, nil
 }
