@@ -1087,6 +1087,9 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 		if f.file != nil {
 			return f.file.Sync()
 		}
+		if d, ok := fsys.(DirSyncer); ok && f.typ == TypeDir {
+			return d.SyncDir(f.path)
+		}
 		return nil
 
 	case msgTlock:

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/fstest"
 
@@ -253,6 +254,74 @@ func TestIOFSMountWritesThroughStandardMethods(t *testing.T) {
 		t.Errorf("file renamed while open holds %q", got)
 	}
 	sh(t, vm, "rm /work/renamed.txt && test ! -e /work/renamed.txt")
+}
+
+// syncFS is a memFS that records its Sync calls.
+type syncFS struct {
+	*memFS
+	fail   map[string]error // names whose Sync returns an error
+	mu     sync.Mutex
+	synced []string
+}
+
+func (s *syncFS) Sync(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.synced = append(s.synced, name+"="+s.read(name))
+	if err := s.fail[name]; err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *syncFS) take() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	synced := s.synced
+	s.synced = nil
+	return synced
+}
+
+// A guest's fsync of a file or directory calls the file system's Sync,
+// after the writes before it, and fails with what Sync returns.
+func TestIOFSMountSync(t *testing.T) {
+	fsys := &syncFS{
+		memFS: &memFS{files: fstest.MapFS{}},
+		fail: map[string]error{
+			"sub/bad": syscall.EIO,
+			"faildir": syscall.EIO,
+		},
+	}
+	vm := boot(t, linux.Config{Mounts: []linux.Mount{{Path: "/work", FS: fsys}}})
+	sh(t, vm, "mkdir /work/sub /work/faildir && echo old > /work/sub/bad")
+
+	for _, c := range []struct {
+		script string
+		want   string
+	}{
+		{"echo hi > /work/a; echo no sync", ""},
+		{"printf hi > /work/b; fsync /work/b", "b=hi"},
+		{"printf hey | dd of=/work/w conv=fsync 2>/dev/null", "w=hey"},            // the writing fd
+		{"printf hi > /work/c; printf yo >> /work/c; fsync -d /work/c", "c=hiyo"}, // fdatasync
+		{"fsync /work", ".="},
+		{"fsync /work/sub", "sub="},
+		{"true < /work/b", ""},
+	} {
+		sh(t, vm, c.script)
+		if got := strings.Join(fsys.take(), ","); got != c.want {
+			t.Errorf("%s: synced %q, want %q", c.script, got, c.want)
+		}
+	}
+
+	for _, path := range []string{"/work/sub/bad", "/work/faildir"} {
+		res, err := vm.Exec(context.Background(), "fsync", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ExitCode == 0 || !strings.Contains(res.Stderr, "I/O error") {
+			t.Errorf("fsync %s whose Sync fails: exit code %d, stderr %q", path, res.ExitCode, res.Stderr)
+		}
+	}
 }
 
 func TestMountPolicyIsValidatedBeforeBoot(t *testing.T) {

@@ -40,6 +40,9 @@ type (
 	chtimesFS interface {
 		Chtimes(name string, atime, mtime time.Time) error
 	}
+	syncFS interface {
+		Sync(name string) error
+	}
 )
 
 // MaxBufferedBytes bounds the content of the files the guest has open
@@ -65,11 +68,12 @@ const MaxBufferedBytes = 256 << 20
 //	Link(oldname, newname string) error
 //	Chmod(name string, mode fs.FileMode) error
 //	Chtimes(name string, atime, mtime time.Time) error
+//	Sync(name string) error  // the guest's fsync of a file or directory
 //
 // A change without its method fails with EROFS (a symbolic link with
 // EOPNOTSUPP, a hard link with EPERM), except that a change of mode or
 // times is accepted and has no effect, as on file systems that store
-// neither.
+// neither, and an fsync without Sync succeeds.
 //
 // WriteFile replaces a whole file, so a file open for writing is held
 // in memory and written out whole at each of the guest's writes: every
@@ -329,6 +333,17 @@ func (s *ioFS) SetAttr(path string, attr p9.SetAttr) error {
 
 func (s *ioFS) StatFS() (p9.StatFS, error) { return p9.StatFS{}, nil }
 
+func (s *ioFS) SyncDir(path string) error { return syncName(s.fsys, rel(path)) }
+
+// syncName calls the file system's Sync, if it has one, for name: ""
+// is a file whose name was removed, which nothing can make durable.
+func syncName(fsys fs.FS, name string) error {
+	if s, ok := fsys.(syncFS); ok && name != "" {
+		return s.Sync(name)
+	}
+	return nil
+}
+
 // bufferedFile is one open of a file open for writing.
 type bufferedFile struct {
 	fs  *ioFS
@@ -419,7 +434,14 @@ func (f *bufferedFile) Stat() (p9.Attr, error) {
 	return a, nil
 }
 
-func (f *bufferedFile) Sync() error { return nil }
+// Sync has nothing to write first: each write reached WriteFile as it
+// was made.
+func (f *bufferedFile) Sync() error {
+	f.fs.mu.Lock()
+	name := f.buf.name
+	f.fs.mu.Unlock()
+	return syncName(f.fs.fsys, name)
+}
 
 func (f *bufferedFile) Close() error {
 	f.fs.mu.Lock()
@@ -490,7 +512,7 @@ func readFull(f io.Reader, p []byte) (int, error) {
 
 func (r *readFile) WriteAt([]byte, int64) (int, error) { return 0, p9.EBADF }
 func (r *readFile) Truncate(uint64) error              { return p9.EBADF }
-func (r *readFile) Sync() error                        { return nil }
+func (r *readFile) Sync() error                        { return syncName(r.fsys, r.name) }
 
 func (r *readFile) Stat() (p9.Attr, error) {
 	r.mu.Lock()
