@@ -12,7 +12,10 @@ import (
 	"io"
 	"path"
 
+	"github.com/goccy/go-linux/internal/egress"
 	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/goccy/go-linux/internal/netrule"
+	"github.com/goccy/go-linux/internal/netstack"
 )
 
 // Snapshot is a machine saved at one moment: its memory, which holds
@@ -122,6 +125,19 @@ func (vm *Machine) Snapshot(ctx context.Context) (*Snapshot, error) {
 // machine has too.
 func (s *Snapshot) MemoryBytes() uint64 { return s.kernel.MemoryBytes }
 
+// PrepareCoW prepares the snapshot for copy-on-write restores where the
+// operating system supports it (memfd_create on Linux, unlinked temp
+// file on macOS). Once prepared, Restore and Machine.Reset map the
+// snapshot's guest memory via mmap(MAP_PRIVATE) instead of copying its
+// pages. The snapshot remains immutable and safe for concurrent
+// restores. Calling PrepareCoW more than once is a no-op.
+func (s *Snapshot) PrepareCoW() error {
+	if err := s.kernel.PrepareCoW(); err != nil {
+		return fmt.Errorf("linux: %w", err)
+	}
+	return nil
+}
+
 // Restore boots a machine that continues a Snapshot. The Config is the
 // new machine's own, with these ties to the saved one:
 //
@@ -149,6 +165,119 @@ func (s *Snapshot) MemoryBytes() uint64 { return s.kernel.MemoryBytes }
 // not share their random numbers.
 func Restore(s *Snapshot, config Config) (*Machine, error) {
 	return boot(config, s, hostEgress)
+}
+
+// Reset stops the machine's running guest and resumes it from s in
+// place, keeping the machine's Config. When the machine and s both use
+// copy-on-write memory (Snapshot.PrepareCoW) of the same size, Reset
+// remaps s directly over the machine's existing guarded address space
+// with a single MAP_FIXED mmap instead of tearing down and re-reserving
+// it.
+//
+// Reset must not be called concurrently with Exec, Command, Snapshot,
+// or Close. If s does not fit the machine's Config, Reset returns an
+// error and leaves the machine running.
+func (vm *Machine) Reset(s *Snapshot) error {
+	if s == nil {
+		return errors.New("linux: nil snapshot")
+	}
+	if vm.closed.Load() {
+		return ErrStopped
+	}
+	config := vm.config
+	if err := s.fits(config); err != nil {
+		return err
+	}
+	cfg := kernel.Config{
+		MemoryBytes:        config.Limits.MemoryBytes,
+		JIT:                config.CPU.JIT,
+		RandomizeAddresses: config.System.RandomizeAddresses,
+	}
+	if config.Image != nil {
+		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: config.Image, Size: config.Image.Size()})
+	}
+	mounts, err := resolveMounts(config.Mounts)
+	if err != nil {
+		return err
+	}
+	programs, programPaths, err := resolvePrograms(config.Programs)
+	if err != nil {
+		return err
+	}
+	access, err := netrule.CompilePolicies(config.Network.Allow, config.Network.Deny)
+	if err != nil {
+		return fmt.Errorf("linux: %w", err)
+	}
+	peers := config.Network.Join
+	networked := !access.DeniesAll() || config.Network.Permit != nil || peers != nil
+	if networked && !s.kernel.Network {
+		return errors.New("linux: the snapshot's machine had no network, so the restored one cannot be given one")
+	}
+	carrier := vm.carrier
+	if carrier == nil {
+		carrier = hostEgress
+	}
+	if s.kernel.Network {
+		cfg.Network = func(deliver func(frame []byte)) kernel.Network {
+			backend := carrier(access, egress.Hooks{Permit: config.Network.Permit, Connect: config.Network.Connect})
+			if peers != nil {
+				backend = &networkBackend{Backend: backend, network: peers, name: config.Network.Name}
+			}
+			return netstack.New(backend, deliver)
+		}
+	}
+
+	vm.published.Lock()
+	for _, listener := range vm.listeners {
+		listener.Close() //nolint:errcheck // closing old listeners before resetting the guest
+	}
+	vm.listeners = nil
+	vm.published.Unlock()
+
+	k, err := kernel.Reset(vm.kernel, cfg, s.kernel)
+	if err != nil {
+		return fmt.Errorf("linux: %w", err)
+	}
+	// Wait for the previous kernel's Run goroutine to exit before
+	// resetting Machine's run state.
+	<-vm.ran
+
+	vm.kernel = k
+	vm.ran = make(chan struct{})
+	vm.exit = kernel.Result{}
+	vm.fault = nil
+
+	vm.guest.Lock()
+	vm.guestDone = false
+	vm.serving = false
+	vm.programs = nil
+	vm.slots = nil
+	vm.sessions = nil
+	vm.imagePrograms = nil
+	vm.guest.Unlock()
+
+	go func() {
+		vm.exit, vm.fault = k.Run(context.Background())
+		close(vm.ran)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
+	defer cancel()
+	if name := config.Network.Name; name != "" {
+		if err = vm.runSystem(ctx, "hostname", name); err != nil {
+			err = fmt.Errorf("linux: the machine's name: %w", err)
+		}
+	}
+	if err == nil {
+		err = vm.mount(ctx, s.mounts, mounts)
+	}
+	if err == nil {
+		err = vm.installPrograms(ctx, s.programs, programPaths, programs)
+	}
+	if err != nil {
+		return errors.Join(err, vm.Close())
+	}
+	return nil
 }
 
 const (

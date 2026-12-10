@@ -11,6 +11,7 @@ import (
 	stdnet "net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goccy/go-linux/internal/egress"
@@ -260,8 +261,9 @@ var ErrStopped = errors.New("linux: the machine has stopped")
 // Machine is a running Linux machine: a Linux kernel in this process,
 // with the Config it was made with.
 type Machine struct {
-	config Config
-	kernel *kernel.Kernel
+	config  Config
+	carrier func(*netrule.Access, egress.Hooks) netstack.Backend
+	kernel  *kernel.Kernel
 
 	// ran is closed when the kernel has ended; exit and fault say how.
 	ran   chan struct{}
@@ -269,6 +271,7 @@ type Machine struct {
 	fault error
 
 	closeOnce sync.Once
+	closed    atomic.Bool
 	closeErr  error
 
 	// guest guards the guest's end of this package in the guest:
@@ -384,7 +387,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	if err != nil {
 		return nil, fmt.Errorf("linux: %w", err)
 	}
-	vm := &Machine{config: config, kernel: k, ran: make(chan struct{})}
+	vm := &Machine{config: config, carrier: carrier, kernel: k, ran: make(chan struct{})}
 	go func() {
 		vm.exit, vm.fault = k.Run(context.Background())
 		close(vm.ran)
@@ -450,6 +453,7 @@ func (s *Snapshot) fits(config Config) error {
 // with it.
 func (vm *Machine) Close() error {
 	vm.closeOnce.Do(func() {
+		vm.closed.Store(true)
 		vm.closeErr = vm.kernel.Close()
 		<-vm.ran
 		vm.published.Lock()
