@@ -91,6 +91,10 @@ type CPUConfig struct {
 	// macOS, in a process that may map memory executable; elsewhere the
 	// processor stays on its interpreter.
 	JIT bool
+	// JITCache, if non-nil and JIT is enabled, shares compiled native
+	// code across machines (including Restore and Reset) so hot guest
+	// blocks are compiled once per cache instead of per machine.
+	JITCache *JITCache
 }
 
 // NetworkConfig is the network access of a machine: allow rules and
@@ -320,6 +324,9 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 		MemoryBytes:        config.Limits.MemoryBytes,
 		JIT:                config.CPU.JIT,
 		RandomizeAddresses: config.System.RandomizeAddresses,
+	}
+	if config.CPU.JITCache != nil {
+		cfg.JITCache = config.CPU.JITCache.cache
 	}
 	if cfg.MemoryBytes == 0 && snapshot == nil {
 		cfg.MemoryBytes = DefaultMemoryBytes

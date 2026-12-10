@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goccy/go-linux/internal/jit"
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
 )
@@ -50,6 +51,9 @@ type Config struct {
 	// jit.go). It takes effect only where package jit runs: arm64 on
 	// Linux and macOS, in a process that may map memory executable.
 	JIT bool
+	// JITCache, if non-nil and JIT is enabled, shares compiled native
+	// code across kernel instances.
+	JITCache *jit.Cache
 }
 
 // ExitKind says how a kernel run ended.

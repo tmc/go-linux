@@ -193,6 +193,9 @@ func (vm *Machine) Reset(s *Snapshot) error {
 		JIT:                config.CPU.JIT,
 		RandomizeAddresses: config.System.RandomizeAddresses,
 	}
+	if config.CPU.JITCache != nil {
+		cfg.JITCache = config.CPU.JITCache.cache
+	}
 	if config.Image != nil {
 		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: config.Image, Size: config.Image.Size()})
 	}
