@@ -27,3 +27,7 @@ func onNetwork(lookup egress.Lookup, dial egress.Dial) func(*netrule.Access, egr
 // Backlog is how many connections a server of the process holds for
 // Accept.
 const Backlog = backlog
+
+// SyscallStrays reports the kernel's count of system calls that reached
+// the hook through another number's slot.
+func (vm *Machine) SyscallStrays() int { return vm.kernel.SyscallStrays() }

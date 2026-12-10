@@ -90,6 +90,12 @@ type CPUConfig struct {
 	// macOS, in a process that may map memory executable; elsewhere the
 	// processor stays on its interpreter.
 	JIT bool
+	// Syscalls, if non-nil, sees every system call the guest's programs
+	// make, before and after the kernel runs it, and may fail or
+	// replace any of them (see SyscallHook). Nil incurs no overhead.
+	// A machine restored from a snapshot uses the Syscalls hook in
+	// Restore's Config, not the one from when the snapshot was taken.
+	Syscalls SyscallHook
 }
 
 // NetworkConfig is the network access of a machine: allow rules and
@@ -316,6 +322,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
 		JIT:                config.CPU.JIT,
+		Syscalls:           config.CPU.Syscalls,
 		RandomizeAddresses: config.System.RandomizeAddresses,
 	}
 	if cfg.MemoryBytes == 0 && snapshot == nil {

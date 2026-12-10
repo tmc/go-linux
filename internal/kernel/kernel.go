@@ -49,6 +49,9 @@ type Config struct {
 	// jit.go). It takes effect only where package jit runs: arm64 on
 	// Linux and macOS, in a process that may map memory executable.
 	JIT bool
+	// Syscalls, if non-nil, sees every system call of the guest's
+	// tasks, and may fail or replace any of them.
+	Syscalls SyscallHook
 }
 
 // ExitKind says how a kernel run ended.
@@ -86,6 +89,7 @@ type Kernel struct {
 	wasi  *wasi
 	tasks *tasks
 	jit   *jitHost
+	sys   *syscalls
 	vsock *vsockDevice
 	net   *netDevice
 
@@ -174,6 +178,11 @@ func New(cfg Config) (*Kernel, error) {
 	mod.MaxMem = size
 	if grow := (size - linuxwasm2go.InitialMemoryBytes) / pageSize; linuxwasm2go.GrowMemory(mod, int32(grow)) < 0 {
 		return nil, fmt.Errorf("kernel: cannot give the guest %d bytes of memory", size)
+	}
+	if cfg.Syscalls != nil {
+		if k.sys, err = installSyscallHook(mod, cfg.Syscalls); err != nil {
+			return nil, err
+		}
 	}
 	k.mod = mod
 	return k, nil
