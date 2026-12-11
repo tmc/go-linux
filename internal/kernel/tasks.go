@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"errors"
 	"fmt"
 	"iter"
 	"runtime/debug"
@@ -81,6 +82,10 @@ func (t *tasks) newStack(fn func()) *stack {
 			// A trap's panic value that is an error stays one, for
 			// errors.Is and errors.As.
 			if err, ok := r.(error); ok {
+				if errors.Is(err, base.ErrStepLimit) {
+					t.k.fail(ErrStepLimit)
+					return
+				}
 				t.k.fail(fmt.Errorf("%w: %w\n%s", errTrap, err, debug.Stack()))
 				return
 			}
