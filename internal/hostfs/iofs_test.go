@@ -4,9 +4,14 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -733,4 +738,288 @@ func TestIOFSForwardOnlyFileOutlivesAFailedClose(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Errorf("the close of the handle in use: %v", err)
 	}
+}
+
+// streamTestFS is an io/fs.FS backed by a host directory that implements
+// OpenFile (and WriteFile, which fails the test if called) to verify the
+// streaming OpenFile path.
+type streamTestFS struct {
+	t           *testing.T
+	root        string
+	mu          sync.Mutex
+	lastFlag    int
+	writeCalled bool
+	fileSyncs   int
+	fsSyncs     []string
+	noFileSync  bool
+	noReaderAt  bool
+	shortWrite  bool
+	shortErr    error
+	nonRegular  bool
+}
+
+func (s *streamTestFS) Open(name string) (fs.File, error) {
+	return os.DirFS(s.root).Open(name)
+}
+
+func (s *streamTestFS) Stat(name string) (fs.FileInfo, error) {
+	return os.Stat(filepath.Join(s.root, filepath.FromSlash(name)))
+}
+
+func (s *streamTestFS) Lstat(name string) (fs.FileInfo, error) {
+	return os.Lstat(filepath.Join(s.root, filepath.FromSlash(name)))
+}
+
+func (s *streamTestFS) WriteFile(string, []byte, fs.FileMode) error {
+	s.mu.Lock()
+	s.writeCalled = true
+	s.mu.Unlock()
+	return errors.New("WriteFile must not be called when OpenFile is present")
+}
+
+func (s *streamTestFS) Sync(name string) error {
+	s.mu.Lock()
+	s.fsSyncs = append(s.fsSyncs, name)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *streamTestFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error) {
+	s.mu.Lock()
+	s.lastFlag = flag
+	noSync := s.noFileSync
+	noReadAt := s.noReaderAt
+	shortWrite := s.shortWrite
+	shortErr := s.shortErr
+	nonReg := s.nonRegular
+	s.mu.Unlock()
+
+	if nonReg {
+		return &fakeSpecialFile{}, nil
+	}
+	f, err := os.OpenFile(filepath.Join(s.root, filepath.FromSlash(name)), flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	if shortWrite {
+		return &shortWriteFile{File: f, err: shortErr}, nil
+	}
+	if noReadAt {
+		return &seekerOnlyWriteFile{f: f}, nil
+	}
+	if noSync {
+		return &noSyncFile{f: f}, nil
+	}
+	return &countingSyncFile{File: f, parent: s}, nil
+}
+
+type countingSyncFile struct {
+	*os.File
+	parent *streamTestFS
+}
+
+func (f *countingSyncFile) Sync() error {
+	f.parent.mu.Lock()
+	f.parent.fileSyncs++
+	f.parent.mu.Unlock()
+	return f.File.Sync()
+}
+
+// noSyncFile wraps *os.File without exposing Sync() so streamFile falls
+// back to FS.Sync(name).
+type noSyncFile struct{ f *os.File }
+
+func (f *noSyncFile) Stat() (fs.FileInfo, error)             { return f.f.Stat() }
+func (f *noSyncFile) Read(p []byte) (int, error)             { return f.f.Read(p) }
+func (f *noSyncFile) ReadAt(p []byte, o int64) (int, error)  { return f.f.ReadAt(p, o) }
+func (f *noSyncFile) WriteAt(p []byte, o int64) (int, error) { return f.f.WriteAt(p, o) }
+func (f *noSyncFile) Truncate(size int64) error              { return f.f.Truncate(size) }
+func (f *noSyncFile) Close() error                           { return f.f.Close() }
+
+// seekerOnlyWriteFile exposes Seek/Read/WriteAt/Truncate without ReadAt.
+type seekerOnlyWriteFile struct{ f *os.File }
+
+func (f *seekerOnlyWriteFile) Stat() (fs.FileInfo, error)             { return f.f.Stat() }
+func (f *seekerOnlyWriteFile) Read(p []byte) (int, error)             { return f.f.Read(p) }
+func (f *seekerOnlyWriteFile) Seek(o int64, w int) (int64, error)     { return f.f.Seek(o, w) }
+func (f *seekerOnlyWriteFile) WriteAt(p []byte, o int64) (int, error) { return f.f.WriteAt(p, o) }
+func (f *seekerOnlyWriteFile) Truncate(size int64) error              { return f.f.Truncate(size) }
+func (f *seekerOnlyWriteFile) Close() error                           { return f.f.Close() }
+
+type shortWriteFile struct {
+	*os.File
+	err error
+}
+
+func (f *shortWriteFile) WriteAt(p []byte, off int64) (int, error) {
+	half := len(p) / 2
+	if half == 0 && len(p) > 0 {
+		half = 1
+	}
+	n, err := f.File.WriteAt(p[:half], off)
+	if err != nil {
+		return n, err
+	}
+	return n, f.err
+}
+
+type fakeSpecialFile struct{ closed bool }
+
+func (f *fakeSpecialFile) Stat() (fs.FileInfo, error) { return fakeSpecialInfo{}, nil }
+func (f *fakeSpecialFile) Read([]byte) (int, error)   { return 0, io.EOF }
+func (f *fakeSpecialFile) Close() error               { f.closed = true; return nil }
+
+type fakeSpecialInfo struct{}
+
+func (fakeSpecialInfo) Name() string       { return "fifo" }
+func (fakeSpecialInfo) Size() int64        { return 0 }
+func (fakeSpecialInfo) Mode() fs.FileMode  { return fs.ModeNamedPipe | 0o600 }
+func (fakeSpecialInfo) ModTime() time.Time { return time.Time{} }
+func (fakeSpecialInfo) IsDir() bool        { return false }
+func (fakeSpecialInfo) Sys() any           { return nil }
+
+// TestIOFSOpenFileStreaming pins the streaming OpenFile path: OpenFile is
+// preferred over WriteFile, O_APPEND is never leaked, ReadAt/WriteAt/
+// Truncate/Sync work directly without the 256 MiB buffer cap, short
+// writes preserve n > 0 + error, Seeker fallback is race-safe, and
+// non-regular files are rejected.
+func TestIOFSOpenFileStreaming(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	backing := &streamTestFS{t: t, root: root}
+	fsys := FromIOFS(backing)
+
+	// Create + WriteAt + ReadAt + Truncate + File.Sync.
+	f, err := fsys.Create("/data", 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.WriteAt([]byte("hello world"), 0); err != nil || n != 11 {
+		t.Fatalf("WriteAt: n=%d, err=%v", n, err)
+	}
+	buf := make([]byte, 5)
+	if n, err := f.ReadAt(buf, 6); err != nil || n != 5 || string(buf) != "world" {
+		t.Fatalf("ReadAt: %q, err=%v", buf[:n], err)
+	}
+	if err := f.Truncate(5); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+	if err := f.Truncate(uint64(math.MaxInt64) + 1); !errors.Is(err, p9.EFBIG) {
+		t.Errorf("Truncate > MaxInt64: %v, want EFBIG", err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if backing.fileSyncs != 1 || len(backing.fsSyncs) != 0 {
+		t.Errorf("sync counts: file=%d, fs=%v; want file=1, fs=[]", backing.fileSyncs, backing.fsSyncs)
+	}
+	if backing.writeCalled {
+		t.Error("WriteFile was called despite OpenFile being implemented")
+	}
+
+	// Append flag must NOT leak os.O_APPEND (os.File.WriteAt rejects O_APPEND).
+	af, err := fsys.Open("/data", p9.OpenFlags{Read: true, Write: true, Append: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backing.lastFlag&os.O_APPEND != 0 {
+		t.Errorf("OpenFile received O_APPEND in flags %#x", backing.lastFlag)
+	}
+	if n, err := af.WriteAt([]byte("!"), 5); err != nil || n != 1 {
+		t.Fatalf("WriteAt on Append open: n=%d, err=%v", n, err)
+	}
+	if err := af.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "data")); err != nil || string(got) != "hello!" {
+		t.Errorf("after append WriteAt: %q, %v", got, err)
+	}
+
+	// Exceeding MaxBufferedBytes (256 MiB) via sparse WriteAt / Truncate succeeds.
+	bigOff := int64(MaxBufferedBytes) + 4096
+	bf, err := fsys.Create("/sparse", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := bf.WriteAt([]byte("tail"), bigOff); err != nil || n != 4 {
+		t.Fatalf("WriteAt beyond MaxBufferedBytes: n=%d, err=%v", n, err)
+	}
+	if a, err := bf.Stat(); err != nil || a.Size != uint64(bigOff+4) {
+		t.Errorf("sparse stat: %+v, %v", a, err)
+	}
+	if err := bf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fallback to FS.Sync(name) when the returned file has no Sync().
+	backing.noFileSync = true
+	nf, err := fsys.Open("/data", p9.OpenFlags{Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nf.Sync(); err != nil {
+		t.Fatalf("fallback Sync: %v", err)
+	}
+	if err := nf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backing.noFileSync = false
+	if !slices.Equal(backing.fsSyncs, []string{"data"}) {
+		t.Errorf("fallback FS.Sync calls = %v, want [data]", backing.fsSyncs)
+	}
+
+	// Seeker fallback under concurrent reads (-race).
+	backing.noReaderAt = true
+	sf, err := fsys.Open("/data", p9.OpenFlags{Read: true, Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b := make([]byte, 6)
+			if n, err := sf.ReadAt(b, 0); err != nil && !errors.Is(err, io.EOF) || string(b[:n]) != "hello!" {
+				t.Errorf("concurrent Seeker ReadAt: %q, %v", b[:n], err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := sf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backing.noReaderAt = false
+
+	// Short write preserves n > 0 alongside ENOSPC / EIO.
+	for _, wantErr := range []error{syscall.ENOSPC, syscall.EIO} {
+		backing.shortWrite = true
+		backing.shortErr = wantErr
+		wf, err := fsys.Open("/data", p9.OpenFlags{Write: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := wf.WriteAt([]byte("abcdef"), 0)
+		if n != 3 || !errors.Is(err, wantErr) {
+			t.Errorf("short WriteAt: n=%d, err=%v; want n=3, err=%v", n, err, wantErr)
+		}
+		if err := wf.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	backing.shortWrite = false
+
+	// Non-regular files are rejected: directory -> EISDIR, special -> EPERM.
+	if _, err := fsys.Open("/sub", p9.OpenFlags{Write: true}); err == nil {
+		t.Error("Open directory for writing succeeded")
+	}
+	backing.nonRegular = true
+	_, err = fsys.Open("/data", p9.OpenFlags{Write: true})
+	wantErrno(t, "OpenFile returning non-regular file", err, p9.EPERM)
+	backing.nonRegular = false
 }

@@ -2,6 +2,7 @@ package linux_test
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	linux "github.com/goccy/go-linux"
 )
@@ -336,5 +338,137 @@ func TestMountPolicyIsValidatedBeforeBoot(t *testing.T) {
 			closeNow(t, vm)
 			t.Errorf("%s: New succeeded", name)
 		}
+	}
+}
+
+// pinnedMTimeFS serves a single mutable file whose ModTime is pinned to
+// time.Unix(1, 0), modeling host-side in-place corruption where size and
+// mtime do not change.
+type pinnedMTimeFS struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (p *pinnedMTimeFS) set(s string) {
+	p.mu.Lock()
+	p.data = []byte(s)
+	p.mu.Unlock()
+}
+
+func (p *pinnedMTimeFS) Open(name string) (fs.File, error) {
+	p.mu.Lock()
+	data := append([]byte(nil), p.data...)
+	p.mu.Unlock()
+	m := fstest.MapFS{
+		"data.txt": {
+			Data:    data,
+			Mode:    0o644,
+			ModTime: time.Unix(1, 0),
+		},
+	}
+	return m.Open(name)
+}
+
+// TestMountUncachedSeesHostMutationsWithPinnedMTime pins both halves of
+// Mount.Uncached: with Uncached: false the guest reads stale cached pages
+// after an in-place host mutation with pinned mtime and identical size,
+// while with Uncached: true the guest immediately observes the new bytes
+// on reopen.
+func TestMountUncachedSeesHostMutationsWithPinnedMTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		uncached bool
+		want     string
+	}{
+		{name: "cached_stale_read", uncached: false, want: "AAAA"},
+		{name: "uncached_fresh_read", uncached: true, want: "BBBB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := &pinnedMTimeFS{data: []byte("AAAA")}
+			vm := boot(t, linux.Config{
+				Mounts: []linux.Mount{{
+					Path:     "/mnt",
+					FS:       fsys,
+					ReadOnly: true,
+					Uncached: tc.uncached,
+				}},
+			})
+			if got := sh(t, vm, "cat /mnt/data.txt"); got != "AAAA" {
+				t.Fatalf("initial read = %q, want AAAA", got)
+			}
+			// Mutate in place with identical length and pinned ModTime.
+			fsys.set("BBBB")
+			if got := sh(t, vm, "cat /mnt/data.txt"); got != tc.want {
+				t.Errorf("read after mutation (uncached=%v) = %q, want %q", tc.uncached, got, tc.want)
+			}
+		})
+	}
+}
+
+// openFileDirFS wraps a host directory as an io/fs.FS implementing
+// OpenFile (and a poison WriteFile that fails if ever called).
+type openFileDirFS struct {
+	root        string
+	mu          sync.Mutex
+	writeCalled bool
+	syncs       int
+}
+
+func (d *openFileDirFS) Open(name string) (fs.File, error) {
+	return os.DirFS(d.root).Open(name)
+}
+
+func (d *openFileDirFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error) {
+	f, err := os.OpenFile(filepath.Join(d.root, filepath.FromSlash(name)), flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	return &trackedSyncFile{File: f, parent: d}, nil
+}
+
+func (d *openFileDirFS) WriteFile(string, []byte, fs.FileMode) error {
+	d.mu.Lock()
+	d.writeCalled = true
+	d.mu.Unlock()
+	return errors.New("WriteFile must not be called when OpenFile is present")
+}
+
+type trackedSyncFile struct {
+	*os.File
+	parent *openFileDirFS
+}
+
+func (f *trackedSyncFile) Sync() error {
+	f.parent.mu.Lock()
+	f.parent.syncs++
+	f.parent.mu.Unlock()
+	return f.File.Sync()
+}
+
+func TestIOFSMountOpenFileStreaming(t *testing.T) {
+	root := t.TempDir()
+	fsys := &openFileDirFS{root: root}
+	vm := boot(t, linux.Config{Mounts: []linux.Mount{{Path: "/stream", FS: fsys}}})
+
+	sh(t, vm, `cd /stream &&
+		printf 'alpha\n' | dd of=out.txt conv=fsync 2>/dev/null &&
+		printf 'beta\n' >> out.txt &&
+		truncate -s 5 out.txt`)
+
+	got, err := os.ReadFile(filepath.Join(root, "out.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "alpha" {
+		t.Errorf("host file = %q, want %q", got, "alpha")
+	}
+	fsys.mu.Lock()
+	writeCalled, syncs := fsys.writeCalled, fsys.syncs
+	fsys.mu.Unlock()
+	if writeCalled {
+		t.Error("WriteFile was called on an FS implementing OpenFile")
+	}
+	if syncs == 0 {
+		t.Error("File.Sync was not called by guest fsync")
 	}
 }

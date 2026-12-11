@@ -89,6 +89,46 @@ func TestQidsOfFilesWithoutInodes(t *testing.T) {
 	}
 }
 
+// TestUncachedExportEmitsZeroQidVersion pins that an export with
+// SetUncached(true) emits qid.version = 0 across attach, walk, open,
+// create, mkdir, symlink and getattr so the guest drops cached pages.
+func TestUncachedExportEmitsZeroQidVersion(t *testing.T) {
+	server, export, root := serveDir(t, false)
+	export.SetUncached(true)
+	writeFile(t, root, "f", "hello")
+	c := connect(t, server)
+	c.ok(tVersion, uint32(128<<10), "9P2000.L")
+
+	attachQ := fieldsOf(t, c.ok(tAttach, uint32(0), ^uint32(0), "user", export.Name(), uint32(0))).qid()
+	if attachQ.version != 0 {
+		t.Errorf("attach qid version = %d, want 0", attachQ.version)
+	}
+	walkQ := c.walk(0, 1, "f")
+	if len(walkQ) != 1 || walkQ[0].version != 0 {
+		t.Errorf("walk qid = %+v, want version 0", walkQ)
+	}
+	openQ := fieldsOf(t, c.ok(tLopen, uint32(1), uint32(0))).qid()
+	if openQ.version != 0 {
+		t.Errorf("lopen qid version = %d, want 0", openQ.version)
+	}
+	if a := c.getattr(1); a.qid.version != 0 {
+		t.Errorf("getattr qid version = %d, want 0", a.qid.version)
+	}
+	c.walk(0, 2)
+	createQ := fieldsOf(t, c.ok(tLcreate, uint32(2), "made", uint32(oRdwr), uint32(0o600), uint32(0))).qid()
+	if createQ.version != 0 {
+		t.Errorf("lcreate qid version = %d, want 0", createQ.version)
+	}
+	mkdirQ := fieldsOf(t, c.ok(tMkdir, uint32(0), "d", uint32(0o755), uint32(0))).qid()
+	if mkdirQ.version != 0 {
+		t.Errorf("mkdir qid version = %d, want 0", mkdirQ.version)
+	}
+	symQ := fieldsOf(t, c.ok(tSymlink, uint32(0), "l", "f", uint32(0))).qid()
+	if symQ.version != 0 {
+		t.Errorf("symlink qid version = %d, want 0", symQ.version)
+	}
+}
+
 // TestMkdirAndSymlink pins the making of directories and links, and the
 // ones refused.
 func TestMkdirAndSymlink(t *testing.T) {

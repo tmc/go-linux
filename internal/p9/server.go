@@ -133,6 +133,7 @@ type Export struct {
 	name     string
 	fs       FS
 	readOnly bool
+	uncached bool
 
 	// conn is the connection that attached; it stays set after the
 	// connection ended, so the export is never attached again.
@@ -151,6 +152,15 @@ func (s *Server) Add(fsys FS, readOnly bool) *Export {
 
 // Name is the attach name the guest mounts the export by.
 func (e *Export) Name() string { return e.name }
+
+// SetUncached controls whether the export emits qid.version = 0 so the
+// guest invalidates cached pages on open and stat. Call before the
+// export is attached.
+func (e *Export) SetUncached(uncached bool) {
+	e.server.mu.Lock()
+	e.uncached = uncached
+	e.server.mu.Unlock()
+}
 
 // Remove stops offering the export and resets its connection.
 func (e *Export) Remove() {
@@ -389,14 +399,21 @@ func qidType(t FileType) uint8 {
 
 // qidOf is a file's qid. Its version changes when the content does
 // (the guest drops its cached pages then): it is made of the
-// modification time and the size, and never 0, which would mean the
-// guest must not cache the file at all.
-func qidOf(path string, a Attr) qid {
-	version := uint32(a.MTime.UnixMicro()) ^ uint32(a.Size)*0x9e3779b1
-	if version == 0 {
-		version = 1
+// modification time and the size, and never 0 unless uncached is true,
+// which tells the guest not to retain cached pages across open and stat.
+func qidOf(path string, a Attr, uncached bool) qid {
+	var version uint32
+	if !uncached {
+		version = uint32(a.MTime.UnixMicro()) ^ uint32(a.Size)*0x9e3779b1
+		if version == 0 {
+			version = 1
+		}
 	}
 	return qid{typ: qidType(a.Type), version: version, path: inode(path, a.Ino, a.Dev)}
+}
+
+func (c *session) qidOf(path string, a Attr) qid {
+	return qidOf(path, a, c.export != nil && c.export.uncached)
 }
 
 // --- A session ----------------------------------------------------------------
@@ -553,7 +570,7 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 		if err := c.newFid(n, "/", TypeDir); err != nil {
 			return err
 		}
-		w.qid(qidOf("/", a))
+		w.qid(c.qidOf("/", a))
 		return nil
 	}
 	if c.export == nil {
@@ -601,7 +618,7 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 				break
 			}
 			path, ftype = next, a.Type
-			qids = append(qids, qidOf(path, a))
+			qids = append(qids, c.qidOf(path, a))
 		}
 		if len(qids) == count {
 			// A fid replaced here (newfid in use, or walked in place)
@@ -691,7 +708,7 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 			}
 		}
 		f.dir = nil
-		w.qid(qidOf(f.path, a))
+		w.qid(c.qidOf(f.path, a))
 		w.u32(0) // iounit: the message size bounds a read or write
 		return nil
 
@@ -739,7 +756,7 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 		}
 		f.path, f.typ, f.dir = path, TypeFile, nil
 		c.setFile(f, file)
-		w.qid(qidOf(path, a))
+		w.qid(c.qidOf(path, a))
 		w.u32(0)
 		return nil
 
@@ -770,7 +787,7 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 		if err != nil {
 			return err
 		}
-		w.qid(qidOf(path, a))
+		w.qid(c.qidOf(path, a))
 		return nil
 
 	case msgTlink:
@@ -898,7 +915,7 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 			ctime = a.MTime
 		}
 		w.u64(getattrBasic)
-		w.qid(qidOf(f.path, a))
+		w.qid(c.qidOf(f.path, a))
 		w.u32(format | a.Mode&0o7777)
 		w.u32(DefaultOwner)
 		w.u32(DefaultOwner)

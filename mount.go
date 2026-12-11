@@ -37,6 +37,7 @@ type Mount struct {
 	// (only standard types, so the file system imports nothing of this
 	// module):
 	//
+	//	OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error)
 	//	WriteFile(name string, data []byte, perm fs.FileMode) error
 	//	Mkdir(name string, perm fs.FileMode) error
 	//	Remove(name string) error
@@ -54,13 +55,24 @@ type Mount struct {
 	// guest calls fsync or fdatasync on a file or a directory (the root
 	// of the mount is "."), after every write before it reached
 	// WriteFile; an error it returns is the guest's, and without it an
-	// fsync succeeds. WriteFile replaces a whole file, so a
-	// file the guest has open for writing is held in the host's memory
-	// (256 MiB for all open files of a mount) and written out whole at
-	// each write: HostDir has neither cost.
+	// fsync succeeds. OpenFile, if present, is preferred over WriteFile
+	// and streams writes directly to the returned fs.File using its
+	// optional io.ReaderAt (or io.Seeker), io.WriterAt, Truncate(int64) error,
+	// and Sync() error (falling back to FS.Sync) methods without buffering
+	// the file in memory. WriteFile replaces a whole file, so a file the
+	// guest has open for writing through WriteFile is held in the host's
+	// memory (256 MiB for all open files of a mount) and written out whole
+	// at each write: OpenFile and HostDir have neither cost.
 	FS fs.FS
 	// ReadOnly refuses every change, whatever FS can do.
 	ReadOnly bool
+	// Uncached disables guest page-cache retention across open and stat
+	// revalidation by emitting 9P qid.version = 0, so host-side in-place
+	// mutations (even with identical size and modification time) are
+	// visible immediately on reopen or stat. An already-open file
+	// descriptor reading repeatedly at the same offset without reopening
+	// or stating may still see cached pages.
+	Uncached bool
 }
 
 // HostDir is a directory of the host for a Mount. Whatever the guest
@@ -94,6 +106,7 @@ type resolvedMount struct {
 	path     string
 	fs       p9.FS
 	readOnly bool
+	uncached bool
 }
 
 // resolveMounts validates the Config's mounts before anything boots.
@@ -109,7 +122,7 @@ func resolveMounts(mounts []Mount) ([]resolvedMount, error) {
 				return nil, fmt.Errorf("linux: mount path %q: mounted twice", clean)
 			}
 		}
-		r := resolvedMount{path: clean, readOnly: m.ReadOnly}
+		r := resolvedMount{path: clean, readOnly: m.ReadOnly, uncached: m.Uncached}
 		switch fsys := m.FS.(type) {
 		case nil:
 			return nil, fmt.Errorf("linux: mount %q: no file system", clean)
@@ -182,6 +195,9 @@ func (vm *Machine) mount(ctx context.Context, stale []string, mounts []resolvedM
 	}
 	for _, m := range mounts {
 		export := server.Add(m.fs, m.readOnly)
+		if m.uncached {
+			export.SetUncached(true)
+		}
 		args := []string{mountHelper, "9p", export.Name(), vm.root() + m.path}
 		if m.readOnly {
 			args = append(args, "ro")
