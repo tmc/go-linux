@@ -492,6 +492,28 @@ func (s *Snapshot) fits(config Config) error {
 	return nil
 }
 
+// AdvanceClock advances a deterministic machine's virtual clock by d
+// and waits until the guest has consumed the fast-forward budget and
+// returned to its deterministic idle point. While the guest is idle
+// waiting on a timer in deterministic mode, its monotonic clock jumps
+// ahead without waiting in real wall time; when no timer is armed, the
+// idle wait advances the virtual clock by the full budget.
+//
+// AdvanceClock returns an error if System.Deterministic is false, or
+// ErrStopped if the machine has stopped. A non-positive d is a no-op.
+func (vm *Machine) AdvanceClock(d time.Duration) error {
+	if !vm.config.System.Deterministic {
+		return errors.New("linux: AdvanceClock requires System.Deterministic")
+	}
+	if err := vm.kernel.AdvanceClock(d); err != nil {
+		if errors.Is(err, kernel.ErrStopped) {
+			return ErrStopped
+		}
+		return err
+	}
+	return nil
+}
+
 // Close stops the machine and releases it. Programs still running end
 // with it.
 func (vm *Machine) Close() error {

@@ -409,7 +409,6 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 	}
 	// The earliest clock subscription bounds the wait; without one the
 	// wait ends only with a wake-up.
-	var timeout <-chan time.Time
 	earliest, bounded := time.Duration(0), false
 	for _, s := range subs {
 		if s.tag != eventClock {
@@ -424,14 +423,15 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 			earliest, bounded = wait, true
 		}
 	}
-	if bounded {
-		timer := time.NewTimer(earliest)
-		defer timer.Stop()
-		timeout = timer.C
-	}
 	if w.k.cfg.Deterministic {
-		w.waitDeterministic(timeout, earliest)
+		w.waitDeterministic(earliest, bounded)
 	} else {
+		var timeout <-chan time.Time
+		if bounded {
+			timer := time.NewTimer(earliest)
+			defer timer.Stop()
+			timeout = timer.C
+		}
 		select {
 		case <-timeout:
 		case <-w.k.wake:
@@ -453,9 +453,10 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 // the guest) the wait takes nothing: not the packets it has sent, of
 // which more may follow, and not a timer, which would then expire
 // before or after the rest. Once the host is settled the wait takes
-// what is pending, all of it; else a timer that expired, but only
-// while the host waits for the guest (a Dial, a dialed connection that
-// is open, Expect). A host that waits for nothing, as between two
+// what is pending, all of it; else virtual-clock fast-forward budget
+// granted by AdvanceClock; else a timer that expired, but only while
+// the host waits for the guest (a Dial, a dialed connection that is
+// open, Expect). A host that waits for nothing, as between two
 // commands, may be gone for any time, so the guest's clock stands
 // still until it is back. A host that stays busy for detHoldMax is
 // taken as settled until it settles, so that a host goroutine that
@@ -463,13 +464,18 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 // case depends on timing.
 //
 // A wait that ends at a timer moves the virtual clock to its deadline.
-func (w *wasi) waitDeterministic(timeout <-chan time.Time, earliest time.Duration) {
+func (w *wasi) waitDeterministic(earliest time.Duration, bounded bool) {
 	k := w.k
 	k.busyGuest.Store(false)
 	k.vsock.handOver()
+	var timer *time.Timer
+	var timeout <-chan time.Time
 	var expired bool
 	var stuckAt *time.Timer // fires when a busy host is to be taken as settled
 	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
 		if stuckAt != nil {
 			stuckAt.Stop()
 		}
@@ -491,12 +497,44 @@ func (w *wasi) waitDeterministic(timeout <-chan time.Time, earliest time.Duratio
 				k.deliverIRQs(true)
 				return
 			}
+			if k.vclockBudget.Load() > 0 {
+				if bounded {
+					if earliest <= 0 {
+						return
+					}
+					if jump := time.Duration(k.takeClockBudget(int64(earliest))); jump > 0 {
+						k.vclock.Add(uint64(jump))
+						if jump >= earliest {
+							return
+						}
+						earliest -= jump
+						if timer != nil {
+							if !timer.Stop() {
+								select {
+								case <-timer.C:
+								default:
+								}
+							}
+							timer.Reset(earliest)
+							timeout = timer.C
+						}
+						continue
+					}
+				} else if jump := k.takeClockBudget(0); jump > 0 {
+					k.vclock.Add(uint64(jump))
+					return
+				}
+			}
 			if expired && (waiting || k.expected.Load() > 0) {
 				if stuck {
 					k.fallback("busy host: a timer fired")
 				}
 				k.vclock.Add(uint64(earliest))
 				return
+			}
+			if bounded && !expired && timer == nil && (waiting || k.expected.Load() > 0) {
+				timer = time.NewTimer(earliest)
+				timeout = timer.C
 			}
 		} else if stuckAt == nil {
 			stuckAt = time.NewTimer(detHoldMax - time.Since(k.busySince))

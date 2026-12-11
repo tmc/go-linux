@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -95,6 +96,9 @@ type Result struct {
 	Message string
 }
 
+// ErrStopped reports an operation on a kernel that has already stopped.
+var ErrStopped = errors.New("kernel: stopped")
+
 // Kernel is one booted (or bootable) kernel instance.
 type Kernel struct {
 	cfg Config
@@ -107,6 +111,9 @@ type Kernel struct {
 	// vclock is the virtual monotonic clock in nanoseconds when
 	// cfg.Deterministic is set.
 	vclock atomic.Uint64
+	// vclockBudget is nanoseconds of host-granted virtual-clock
+	// fast-forward budget when cfg.Deterministic is set.
+	vclockBudget atomic.Int64
 	// rand is the entropy source used by Random_get when non-nil
 	// (either cfg.Rand or a ChaCha8 PRNG seeded from cfg.Seed when
 	// cfg.Deterministic is true).
@@ -317,6 +324,79 @@ func (k *Kernel) Input(p []byte) {
 	k.wakeIdle()
 }
 
+// AdvanceClock adds d to a deterministic kernel's virtual-clock
+// fast-forward budget, wakes an idle wait so pending timers can jump
+// ahead without waiting in real wall time, and waits until the kernel
+// has consumed the budget and returned to its quiet idle point (see
+// waitQuiet).
+func (k *Kernel) AdvanceClock(d time.Duration) error {
+	if !k.cfg.Deterministic {
+		return errors.New("kernel: AdvanceClock requires Deterministic")
+	}
+	if k.exited() {
+		return ErrStopped
+	}
+	if d <= 0 {
+		return nil
+	}
+	add := int64(d)
+	k.quietMu.Lock()
+	for {
+		cur := k.vclockBudget.Load()
+		var next int64
+		if cur > math.MaxInt64-add {
+			next = math.MaxInt64
+		} else {
+			next = cur + add
+		}
+		if k.vclockBudget.CompareAndSwap(cur, next) {
+			break
+		}
+	}
+	select {
+	case <-k.quiet:
+		k.quiet = make(chan struct{})
+	default:
+	}
+	quiet := k.quiet
+	k.quietMu.Unlock()
+	k.wakeIdle()
+	if !k.started.Load() {
+		return nil
+	}
+	t := time.NewTimer(detHoldMax)
+	defer t.Stop()
+	select {
+	case <-quiet:
+		return nil
+	case <-t.C:
+		k.fallback("advance clock: the guest was not quiet")
+		k.busyGuest.Store(true)
+		return nil
+	case <-k.done:
+		return ErrStopped
+	}
+}
+
+// takeClockBudget atomically deducts up to limit nanoseconds from
+// vclockBudget (or the entire budget if limit <= 0) and returns the
+// amount taken.
+func (k *Kernel) takeClockBudget(limit int64) int64 {
+	for {
+		cur := k.vclockBudget.Load()
+		if cur <= 0 {
+			return 0
+		}
+		take := cur
+		if limit > 0 && take > limit {
+			take = limit
+		}
+		if k.vclockBudget.CompareAndSwap(cur, cur-take) {
+			return take
+		}
+	}
+}
+
 // Expect tells a deterministic kernel that the host waits for the guest
 // until the returned function is called, so that the guest's timers run
 // meanwhile (see waitDeterministic). Waits in a vsock Dial and on a
@@ -337,6 +417,9 @@ func (k *Kernel) Expect() (done func()) {
 func (k *Kernel) setQuiet(quiet bool) {
 	k.quietMu.Lock()
 	defer k.quietMu.Unlock()
+	if quiet && k.vclockBudget.Load() > 0 {
+		quiet = false
+	}
 	select {
 	case <-k.quiet:
 		if !quiet {
