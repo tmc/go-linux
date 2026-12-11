@@ -262,6 +262,7 @@ var ErrStopped = errors.New("linux: the machine has stopped")
 // with the Config it was made with.
 type Machine struct {
 	config  Config
+	imageID *imageIdentity
 	carrier func(*netrule.Access, egress.Hooks) netstack.Backend
 	kernel  *kernel.Kernel
 
@@ -327,6 +328,10 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	if config.Image != nil {
 		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: config.Image, Size: config.Image.Size()})
 	}
+	imageID, err := identify(config.Image)
+	if err != nil {
+		return nil, err
+	}
 	mounts, err := resolveMounts(config.Mounts)
 	if err != nil {
 		return nil, err
@@ -357,7 +362,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	// it was saved with, whatever the Config says now.
 	networked := !access.DeniesAll() || config.Network.Permit != nil || peers != nil
 	if snapshot != nil {
-		if err := snapshot.fits(config); err != nil {
+		if err := snapshot.fits(config, imageID); err != nil {
 			return nil, err
 		}
 		if networked && !snapshot.kernel.Network {
@@ -387,7 +392,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	if err != nil {
 		return nil, fmt.Errorf("linux: %w", err)
 	}
-	vm := &Machine{config: config, carrier: carrier, kernel: k, ran: make(chan struct{})}
+	vm := &Machine{config: config, imageID: imageID, carrier: carrier, kernel: k, ran: make(chan struct{})}
 	go func() {
 		vm.exit, vm.fault = k.Run(context.Background())
 		close(vm.ran)
@@ -429,16 +434,13 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	return vm, nil
 }
 
-// fits reports why policy cannot be the Config of a machine restored
-// from the snapshot, apart from its network.
-func (s *Snapshot) fits(config Config) error {
+// fits reports why config cannot be the Config of a machine restored
+// from the snapshot, apart from its network. image is identify(config.Image).
+func (s *Snapshot) fits(config Config, image *imageIdentity) error {
 	if size := config.Limits.MemoryBytes; size != 0 && size != s.kernel.MemoryBytes {
 		return fmt.Errorf("linux: the snapshot's machine has %d bytes of memory, Limits.MemoryBytes asks for %d", s.kernel.MemoryBytes, size)
 	}
-	image, err := identify(config.Image)
 	switch {
-	case err != nil:
-		return err
 	case s.image == nil && image != nil:
 		return errors.New("linux: the snapshot's machine booted the base system, the Config has an Image")
 	case s.image != nil && image == nil:

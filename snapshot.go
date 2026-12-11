@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"reflect"
+	"slices"
 
 	"github.com/goccy/go-linux/internal/egress"
 	"github.com/goccy/go-linux/internal/kernel"
@@ -86,10 +88,6 @@ var ErrSnapshotBlocked = errors.New("linux: a program of the guest could not be 
 // whole size, and not the guest's cache of Image files, which the
 // guest drops for it and reads again when it needs them.
 func (vm *Machine) Snapshot(ctx context.Context) (*Snapshot, error) {
-	image, err := identify(vm.config.Image)
-	if err != nil {
-		return nil, err
-	}
 	// The kernel takes a snapshot request only once it has booted; the
 	// guest's session service answering says that it has.
 	conn, err := vm.dialSession(ctx)
@@ -111,7 +109,7 @@ func (vm *Machine) Snapshot(ctx context.Context) (*Snapshot, error) {
 		}
 		return nil, err
 	}
-	s := &Snapshot{kernel: snap, image: image}
+	s := &Snapshot{kernel: snap, image: vm.imageID}
 	for _, m := range vm.config.Mounts {
 		s.mounts = append(s.mounts, path.Clean(m.Path))
 	}
@@ -168,24 +166,59 @@ func Restore(s *Snapshot, config Config) (*Machine, error) {
 }
 
 // Reset stops the machine's running guest and resumes it from s in
-// place, keeping the machine's Config. When the machine and s both use
-// copy-on-write memory (Snapshot.PrepareCoW) of the same size, Reset
-// remaps s directly over the machine's existing guarded address space
-// with a single MAP_FIXED mmap instead of tearing down and re-reserving
-// it.
-//
-// Reset must not be called concurrently with Exec, Command, Snapshot,
-// or Close. If s does not fit the machine's Config, Reset returns an
-// error and leaves the machine running.
+// place, keeping the machine's Config. It is equivalent to
+// vm.ResetWith(s, vm.config).
 func (vm *Machine) Reset(s *Snapshot) error {
+	return vm.ResetWith(s, vm.config)
+}
+
+// ResetWith stops the machine's running guest and resumes it from s in
+// place with config. When the machine and s both use copy-on-write
+// memory (Snapshot.PrepareCoW) of the same size, ResetWith remaps s
+// directly over the machine's existing guarded address space with a
+// single MAP_FIXED mmap and reuses its function table (m.T0) instead
+// of tearing down and re-reserving them.
+//
+// Compared to Restore, ResetWith keeps the machine's existing
+// Network.Join membership: config.Network.Join, Name, Aliases, and
+// Disconnected must match the machine's current Config. As with
+// Restore, config.Image must match the image s was saved with,
+// config.Limits.MemoryBytes must be zero or equal to s.MemoryBytes(),
+// and config.Network may allow traffic only if s had a network.
+// Changing Network.Join membership requires Restore.
+//
+// Mounts, Programs, CPU, Process, Limits (other than MemoryBytes),
+// System, and network egress rules (Allow, Deny, Permit, Connect) may
+// vary freely across ResetWith calls.
+//
+// On resume, the kernel reseeds its CSPRNG from the host, so
+// getrandom(2), /dev/urandom, and AT_RANDOM vary for newly exec'd
+// processes. Userspace PRNGs or DRBGs already initialized in memory
+// before the snapshot (for example, inside a background daemon) are
+// not reseeded automatically.
+//
+// ResetWith must not be called concurrently with Exec, Command,
+// Snapshot, or Close. If s or config is invalid, ResetWith returns an
+// error and leaves the machine running with its previous Config.
+func (vm *Machine) ResetWith(s *Snapshot, config Config) error {
 	if s == nil {
 		return errors.New("linux: nil snapshot")
 	}
 	if vm.closed.Load() {
 		return ErrStopped
 	}
-	config := vm.config
-	if err := s.fits(config); err != nil {
+	imageID := vm.imageID
+	if !sameImage(config.Image, vm.config.Image) {
+		var err error
+		imageID, err = identify(config.Image)
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.fits(config, imageID); err != nil {
+		return err
+	}
+	if err := validateResetNetwork(vm.config.Network, config.Network); err != nil {
 		return err
 	}
 	cfg := kernel.Config{
@@ -227,13 +260,6 @@ func (vm *Machine) Reset(s *Snapshot) error {
 		}
 	}
 
-	vm.published.Lock()
-	for _, listener := range vm.listeners {
-		listener.Close() //nolint:errcheck // closing old listeners before resetting the guest
-	}
-	vm.listeners = nil
-	vm.published.Unlock()
-
 	k, err := kernel.Reset(vm.kernel, cfg, s.kernel)
 	if err != nil {
 		return fmt.Errorf("linux: %w", err)
@@ -242,6 +268,21 @@ func (vm *Machine) Reset(s *Snapshot) error {
 	// resetting Machine's run state.
 	<-vm.ran
 
+	vm.published.Lock()
+	for _, listener := range vm.listeners {
+		listener.Close() //nolint:errcheck // closing old listeners before resetting the guest
+	}
+	vm.listeners = nil
+	vm.published.Unlock()
+
+	if peers != nil {
+		peers.mu.Lock()
+		vm.config = config
+		peers.mu.Unlock()
+	} else {
+		vm.config = config
+	}
+	vm.imageID = imageID
 	vm.kernel = k
 	vm.ran = make(chan struct{})
 	vm.exit = kernel.Result{}
@@ -276,6 +317,34 @@ func (vm *Machine) Reset(s *Snapshot) error {
 	}
 	if err != nil {
 		return errors.Join(err, vm.Close())
+	}
+	return nil
+}
+
+// sameImage reports whether a and b are the same Image interface value
+// without panicking on uncomparable dynamic types.
+func sameImage(a, b Image) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta := reflect.TypeOf(a)
+	return ta == reflect.TypeOf(b) && ta.Comparable() && a == b
+}
+
+// validateResetNetwork reports whether next changes any Network.Join
+// membership field that cannot vary across ResetWith.
+func validateResetNetwork(cur, next NetworkConfig) error {
+	if cur.Join != next.Join {
+		return errors.New("linux: ResetWith cannot change Network.Join")
+	}
+	if cur.Name != next.Name {
+		return errors.New("linux: ResetWith cannot change Network.Name")
+	}
+	if !slices.Equal(cur.Aliases, next.Aliases) {
+		return errors.New("linux: ResetWith cannot change Network.Aliases")
+	}
+	if cur.Disconnected != next.Disconnected {
+		return errors.New("linux: ResetWith cannot change Network.Disconnected")
 	}
 	return nil
 }
