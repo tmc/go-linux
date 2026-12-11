@@ -197,9 +197,14 @@ func (h *jitHost) yield() {
 	}
 }
 
-// release frees every compiled function; the kernel no longer runs.
-func (h *jitHost) release() {
+// release restores any JIT-compiled function table slots back to
+// their original stubs (if m != nil) and frees every compiled
+// function; the kernel no longer runs.
+func (h *jitHost) release(m *base.Module) {
 	for slot, s := range h.slots {
+		if m != nil && int(slot) >= 0 && int(slot) < len(m.T0) {
+			m.T0[slot] = s.stub
+		}
 		s.code.Free()
 		delete(h.slots, slot)
 	}

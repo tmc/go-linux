@@ -354,7 +354,7 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 	mapped, err := base.MapMemory(int(s.MemoryBytes))
 	if err == nil {
 		if cow != nil {
-			return restoreOnMemory(cfg, s, cow, mapped)
+			return restoreOnMemory(cfg, s, cow, mapped, nil)
 		}
 		k, size, err := newKernelBase(cfg)
 		if err != nil {
@@ -394,17 +394,18 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 }
 
 // Reset stops prev and returns a fresh Kernel resumed from s, reusing
-// prev's guarded address-space reservation in place via MAP_FIXED when
-// prev owns a CoW mapping of the same size and s has PrepareCoW.
+// prev's guarded address-space reservation in place via MAP_FIXED and
+// reusing prev's cleaned function table (m.T0) when prev owns a CoW
+// mapping of the same size and s has PrepareCoW.
 // If cfg or s is invalid, prev is left untouched.
 func Reset(prev *Kernel, cfg Config, s *Snapshot) (*Kernel, error) {
 	if err := validateRestore(&cfg, s); err != nil {
 		return nil, err
 	}
-	mem := prev.stopAndTakeMappedMem()
+	mem, reuse := prev.stopAndTakeState()
 	cow := s.getCoW()
 	if mem != nil && cow != nil && uint64(len(mem)) == s.MemoryBytes {
-		return restoreOnMemory(cfg, s, cow, mem)
+		return restoreOnMemory(cfg, s, cow, mem, reuse)
 	}
 	if mem != nil {
 		base.UnmapMemory(mem) //nolint:errcheck // discarding mismatched mapping before fresh Restore
@@ -412,7 +413,7 @@ func Reset(prev *Kernel, cfg Config, s *Snapshot) (*Kernel, error) {
 	return Restore(cfg, s)
 }
 
-func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte) (*Kernel, error) {
+func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte, reuse *base.Module) (*Kernel, error) {
 	if err := cow.mapAt(mem); err != nil {
 		base.UnmapMemory(mem) //nolint:errcheck // returning the map error
 		return nil, err
@@ -422,10 +423,15 @@ func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte) (*Kerne
 		base.UnmapMemory(mem) //nolint:errcheck // returning the setup error
 		return nil, err
 	}
-	mod, err := instantiateFromSnapshot(k, mem, size)
-	if err != nil {
-		base.UnmapMemory(mem) //nolint:errcheck // returning the instantiation error
-		return nil, err
+	var mod *base.Module
+	if reuse != nil && len(reuse.T0) > 0 {
+		mod = reuseModule(k, reuse, size)
+	} else {
+		mod, err = instantiateFromSnapshot(k, mem, size)
+		if err != nil {
+			base.UnmapMemory(mem) //nolint:errcheck // returning the instantiation error
+			return nil, err
+		}
 	}
 	k.mod = mod
 	k.mappedMem = mem

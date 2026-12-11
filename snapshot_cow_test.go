@@ -350,3 +350,63 @@ func procVmRSSBytes(t *testing.T) int64 {
 	t.Fatal("/proc/self/status has no VmRSS")
 	return 0
 }
+
+func BenchmarkMachineReset(b *testing.B) {
+	ctx := context.Background()
+	vm, err := linux.New(linux.Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	snap, err := vm.Snapshot(ctx)
+	if closeErr := vm.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := snap.PrepareCoW(); err != nil {
+		b.Fatalf("PrepareCoW: %v", err)
+	}
+
+	b.Run("reset-only", func(b *testing.B) {
+		m, err := linux.Restore(snap, linux.Config{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer func() {
+			if err := m.Close(); err != nil {
+				b.Errorf("Close: %v", err)
+			}
+		}()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := m.Reset(snap); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("reset-exec", func(b *testing.B) {
+		m, err := linux.Restore(snap, linux.Config{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer func() {
+			if err := m.Close(); err != nil {
+				b.Errorf("Close: %v", err)
+			}
+		}()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := m.Reset(snap); err != nil {
+				b.Fatal(err)
+			}
+			res, err := m.Exec(ctx, "true")
+			if err != nil || res.ExitCode != 0 {
+				b.Fatalf("exec: err=%v exit=%d", err, res.ExitCode)
+			}
+		}
+	})
+}

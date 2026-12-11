@@ -207,13 +207,52 @@ func instantiate(k *Kernel, size uint64) (mod *base.Module, err error) {
 	return linuxwasm2go.NewWithWASIReserve(k.wasi, env{}, &devices{k: k}, int(size)), nil
 }
 
+var (
+	snapshotGlobalsOnce sync.Once
+	snapshotGlobals     [6]int64
+)
+
+func recordSnapshotGlobals(mod *base.Module) {
+	snapshotGlobalsOnce.Do(func() {
+		snapshotGlobals = [6]int64{mod.G0, mod.G1, mod.G2, mod.G3, mod.G4, mod.G5}
+	})
+}
+
 func instantiateFromSnapshot(k *Kernel, mem []byte, size uint64) (mod *base.Module, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			mod, err = nil, fmt.Errorf("kernel: cannot adopt the guest's memory: %v", r)
 		}
 	}()
-	return linuxwasm2go.NewFromSnapshot(k.wasi, env{}, &devices{k: k}, mem, size, nil), nil
+	mod = linuxwasm2go.NewFromSnapshot(k.wasi, env{}, &devices{k: k}, mem, size, nil)
+	recordSnapshotGlobals(mod)
+	return mod, nil
+}
+
+// reuseModule rebinds a cleaned base.Module (from stopAndTakeState) to
+// k without reallocating the 8622-entry function table T0.
+func reuseModule(k *Kernel, mod *base.Module, size uint64) *base.Module {
+	mod.G0 = snapshotGlobals[0]
+	mod.G1 = snapshotGlobals[1]
+	mod.G2 = snapshotGlobals[2]
+	mod.G3 = snapshotGlobals[3]
+	mod.G4 = snapshotGlobals[4]
+	mod.G5 = snapshotGlobals[5]
+	mod.Wasi_snapshot_preview1 = k.wasi
+	mod.Env = env{}
+	mod.Unkernel = &devices{k: k}
+	if mod.MemMu == nil {
+		mod.MemMu = &sync.Mutex{}
+	}
+	if mod.MemSize == nil {
+		mod.MemSize = new(atomic.Uint64)
+	}
+	mod.MemSize.Store(size)
+	mod.Threads = &base.ThreadPool{}
+	mod.StepsLeft = 0
+	mod.StepsSlice = 0
+	mod.StepsShared = &base.StepBudget{}
+	return mod
 }
 
 func unmapKernelMemory(mem []byte) {
@@ -257,12 +296,15 @@ func (k *Kernel) Close() error {
 	// Once: every call returns when the first has given everything
 	// back, and the module is not touched after that.
 	k.release.Do(func() {
-		k.mod.Interrupt()
+		if k.mod != nil {
+			k.mod.Interrupt()
+		}
 		// A Run that is starting has started its first task or seen the
 		// exit before the tasks are waited for.
 		k.starting.Lock()
 		k.starting.Unlock() //nolint:staticcheck // empty on purpose (SA2001): it waits for a Run that is starting
 		k.tasks.running.Wait()
+		k.jit.release(k.mod)
 		// Where the guest's memory is address space reserved for its
 		// largest size plus guard pages (Unix), it goes back now rather
 		// than when the garbage collector gets to the instance.
@@ -274,10 +316,9 @@ func (k *Kernel) Close() error {
 			k.mod.Memory, k.mod.MemReserve, k.mod.M = nil, nil, nil
 			k.mod.MemSize.Store(0)
 			base.UnmapMemory(mem) //nolint:errcheck // kernel is closing
-		} else {
+		} else if k.mod != nil {
 			linuxwasm2go.ReleaseMemory(k.mod)
 		}
-		k.jit.release()
 		// Elsewhere the memory is the Go heap's, which the collector
 		// frees once the instance is unreachable: a closed kernel that
 		// is kept holds it no longer.
@@ -286,30 +327,35 @@ func (k *Kernel) Close() error {
 	return nil
 }
 
-// stopAndTakeMappedMem stops the kernel like Close, releases its JIT
-// code, and if it owns a base.MapMemory reservation, detaches and
-// returns it so an in-place Reset can remap it without munmap+mmap.
-func (k *Kernel) stopAndTakeMappedMem() []byte {
+// stopAndTakeState stops the kernel like Close, cleans any JIT
+// wrappers out of mod.T0, and if it owns a base.MapMemory
+// reservation, detaches and returns both the mapping and the cleaned
+// base.Module so an in-place Reset can remap memory and reuse mod.T0
+// without reallocating the function table.
+func (k *Kernel) stopAndTakeState() ([]byte, *base.Module) {
 	k.exit(Result{Kind: ExitStopped})
-	k.mod.Interrupt()
-	k.starting.Lock()
-	k.starting.Unlock() //nolint:staticcheck // empty on purpose (SA2001): it waits for a Run that is starting
-	k.tasks.running.Wait()
 	var mem []byte
+	var mod *base.Module
 	k.release.Do(func() {
+		if k.mod != nil {
+			k.mod.Interrupt()
+		}
+		k.starting.Lock()
+		k.starting.Unlock() //nolint:staticcheck // empty on purpose (SA2001): it waits for a Run that is starting
+		k.tasks.running.Wait()
+		k.jit.release(k.mod)
 		if k.mappedMem != nil {
 			k.mappedMemCleanup.Stop()
 			k.mappedMemCleanup = runtime.Cleanup{}
 			mem = k.mappedMem
 			k.mappedMem = nil
-			k.mod.Memory, k.mod.MemReserve, k.mod.M = nil, nil, nil
-			k.mod.MemSize.Store(0)
-		} else {
+			mod = k.mod
+		} else if k.mod != nil {
 			linuxwasm2go.ReleaseMemory(k.mod)
 		}
-		k.jit.release()
+		k.mod = nil
 	})
-	return mem
+	return mem, mod
 }
 
 // Done is closed once the kernel has exited, panicked or was stopped.
