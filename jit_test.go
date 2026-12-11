@@ -258,3 +258,166 @@ func TestGuestJITCacheAcrossResets(t *testing.T) {
 		t.Fatalf("expected JITCache hits > 0 across resets; stats=%+v", st)
 	}
 }
+
+type blockCollector struct {
+	mu     sync.Mutex
+	counts map[uint64]int
+	total  int
+}
+
+func newBlockCollector() *blockCollector {
+	return &blockCollector{counts: make(map[uint64]int)}
+}
+
+func (c *blockCollector) Block(id uint64) {
+	c.mu.Lock()
+	c.counts[id]++
+	c.total++
+	c.mu.Unlock()
+}
+
+func (c *blockCollector) snapshot() (total int, unique map[uint64]int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	unique = make(map[uint64]int, len(c.counts))
+	for k, v := range c.counts {
+		unique[k] = v
+	}
+	return c.total, unique
+}
+
+func TestCPUConfigComparable(t *testing.T) {
+	a := newBlockCollector()
+	b := newBlockCollector()
+	if (linux.CPUConfig{}) != (linux.CPUConfig{}) {
+		t.Fatal("zero CPUConfig != zero CPUConfig")
+	}
+	if (linux.CPUConfig{JIT: true, Blocks: a}) != (linux.CPUConfig{JIT: true, Blocks: a}) {
+		t.Fatal("identical CPUConfig with pointer BlockHook did not compare equal")
+	}
+	if (linux.CPUConfig{JIT: true, Blocks: a}) == (linux.CPUConfig{JIT: true, Blocks: b}) {
+		t.Fatal("distinct pointer BlockHooks compared equal")
+	}
+}
+
+func TestGuestJITBlockHook(t *testing.T) {
+	nativeCode(t)
+
+	// JIT: false must never fire Blocks.
+	offHook := newBlockCollector()
+	vmOff := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: false, Blocks: offHook}})
+	res, err := vmOff.Exec(context.Background(), "sh", "-c", `dd if=/dev/zero bs=64k count=8 2>/dev/null | sha256sum`)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("JIT=false exec: %+v, %v", res, err)
+	}
+	if total, _ := offHook.snapshot(); total != 0 {
+		t.Fatalf("Blocks fired %d times with JIT: false, want 0", total)
+	}
+
+	// Shared JITCache with distinct workloads and concurrent restores.
+	cache := linux.NewJITCache()
+	t.Cleanup(func() {
+		if err := cache.Close(); err != nil {
+			t.Errorf("cache close: %v", err)
+		}
+	})
+
+	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: true, JITCache: cache}})
+	snap := snapshot(t, base)
+	if err := snap.PrepareCoW(); err != nil {
+		t.Fatalf("PrepareCoW: %v", err)
+	}
+
+	runWorkload := func(script string) (int, map[uint64]int) {
+		hook := newBlockCollector()
+		vm, err := linux.Restore(snap, linux.Config{
+			CPU: linux.CPUConfig{JIT: true, JITCache: cache, Blocks: hook},
+		})
+		if err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+		defer closeNow(t, vm)
+		res, err := vm.Exec(context.Background(), "sh", "-c", script)
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("exec %q: %+v, %v", script, res, err)
+		}
+		return hook.snapshot()
+	}
+
+	shaTotal, shaBlocks := runWorkload(`dd if=/dev/zero bs=64k count=16 2>/dev/null | sha256sum`)
+	gzipTotal, gzipBlocks := runWorkload(`seq 1 20000 | gzip -c | wc -c`)
+	if shaTotal == 0 || len(shaBlocks) == 0 {
+		t.Fatalf("sha256 workload observed no JIT blocks: total=%d unique=%d", shaTotal, len(shaBlocks))
+	}
+	if gzipTotal == 0 || len(gzipBlocks) == 0 {
+		t.Fatalf("gzip workload observed no JIT blocks: total=%d unique=%d", gzipTotal, len(gzipBlocks))
+	}
+	diff := false
+	for id := range gzipBlocks {
+		if _, ok := shaBlocks[id]; !ok {
+			diff = true
+			break
+		}
+	}
+	if !diff {
+		t.Fatalf("expected distinct JIT block sets for sha256 (%d) and gzip (%d)", len(shaBlocks), len(gzipBlocks))
+	}
+
+	// Concurrent restores sharing JITCache with independent hooks + nil hook.
+	const shaScript = `dd if=/dev/zero bs=64k count=16 2>/dev/null | sha256sum`
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var hook *blockCollector
+			cfg := linux.Config{CPU: linux.CPUConfig{JIT: true, JITCache: cache}}
+			if id != 0 {
+				hook = newBlockCollector()
+				cfg.CPU.Blocks = hook
+			}
+			vm, err := linux.Restore(snap, cfg)
+			if err != nil {
+				t.Errorf("g%d restore: %v", id, err)
+				return
+			}
+			res, err := vm.Exec(context.Background(), "sh", "-c", shaScript)
+			if err != nil || res.ExitCode != 0 {
+				t.Errorf("g%d exec: %+v, %v", id, res, err)
+			}
+			if err := vm.Close(); err != nil {
+				t.Errorf("g%d close: %v", id, err)
+			}
+			if hook != nil {
+				if total, uniq := hook.snapshot(); total == 0 || len(uniq) == 0 {
+					t.Errorf("g%d observed no blocks: total=%d unique=%d", id, total, len(uniq))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Machine.Reset propagates CPU.Blocks.
+	resetHook := newBlockCollector()
+	vmReset := restore(t, snap, linux.Config{
+		CPU: linux.CPUConfig{JIT: true, JITCache: cache, Blocks: resetHook},
+	})
+	if res, err := vmReset.Exec(context.Background(), "sh", "-c", shaScript); err != nil || res.ExitCode != 0 {
+		t.Fatalf("pre-reset exec: %+v, %v", res, err)
+	}
+	beforeReset, _ := resetHook.snapshot()
+	if err := vmReset.Reset(snap); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if res, err := vmReset.Exec(context.Background(), "sh", "-c", shaScript); err != nil || res.ExitCode != 0 {
+		t.Fatalf("post-reset exec: %+v, %v", res, err)
+	}
+	afterReset, _ := resetHook.snapshot()
+	if afterReset <= beforeReset {
+		t.Fatalf("Blocks did not fire after Reset: before=%d after=%d", beforeReset, afterReset)
+	}
+
+	if st := cache.Stats(); st.Hits == 0 {
+		t.Fatalf("expected JITCache hits > 0, stats=%+v", st)
+	}
+}

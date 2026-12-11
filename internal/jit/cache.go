@@ -3,6 +3,7 @@ package jit
 import (
 	"container/list"
 	"crypto/sha256"
+	"encoding/binary"
 	"sync"
 	"sync/atomic"
 )
@@ -77,6 +78,20 @@ func (h *CachedCode) Code() *Code { return h.entry.code }
 // CodeBytes returns the machine code size in bytes.
 func (h *CachedCode) CodeBytes() int { return h.entry.codeBytes }
 
+// BlockID returns the stable 64-bit identifier of the cached block,
+// matching BlockID on the wasm module it was compiled from.
+func (h *CachedCode) BlockID() uint64 {
+	return binary.LittleEndian.Uint64(h.entry.key.hash[:8])
+}
+
+// BlockID returns the stable 64-bit identifier of a compiled guest
+// block's wasm module, derived from the first 8 bytes of its SHA-256
+// digest.
+func BlockID(wasm []byte) uint64 {
+	sum := sha256.Sum256(wasm)
+	return binary.LittleEndian.Uint64(sum[:8])
+}
+
 // Release drops this reference to the cached Code, freeing its
 // executable memory once the cache and all other handles have released
 // it. Safe to call more than once.
@@ -140,7 +155,7 @@ func (c *Cache) GetOrCompile(wasm []byte, memSize uint64) (handle *CachedCode, h
 	if c.closed {
 		c.misses++
 		c.mu.Unlock()
-		return &CachedCode{entry: &cacheEntry{code: code, codeBytes: codeBytes, refs: 1}}, false, nil
+		return &CachedCode{entry: &cacheEntry{key: key, code: code, codeBytes: codeBytes, refs: 1}}, false, nil
 	}
 	if e, ok := c.entries[key]; ok {
 		e.refs++

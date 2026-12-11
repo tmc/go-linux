@@ -30,6 +30,13 @@ const jitSlots = 1024
 // jitFunc is the type of a compiled function in the kernel's table.
 type jitFunc = func(*base.Module, int64, int64, int64, int64) int64
 
+// BlockHook receives the 64-bit identifier of each JIT-compiled guest
+// block before it executes. Implementations should use pointer receivers
+// so configurations containing a BlockHook remain comparable.
+type BlockHook interface {
+	Block(id uint64)
+}
+
 // JITStats counts what the JIT host did.
 type JITStats struct {
 	// Enabled: Config.JIT is set and native code runs here.
@@ -131,6 +138,7 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 		code      *jit.Code
 		cached    *jit.CachedCode
 		codeBytes int
+		blockID   uint64
 	)
 	if cache := h.k.cfg.JITCache; cache != nil {
 		var (
@@ -144,6 +152,7 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 		}
 		code = cached.Code()
 		codeBytes = cached.CodeBytes()
+		blockID = cached.BlockID()
 		if hit {
 			h.stats.CacheHits++
 		} else {
@@ -179,9 +188,19 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 	}
 	s.code = code
 	s.cached = cached
-	m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
-		return h.call(code, m, x, cpu, irqp, jl)
-	})
+	if blocks := h.k.cfg.Blocks; blocks != nil {
+		if cached == nil {
+			blockID = jit.BlockID(module)
+		}
+		m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
+			blocks.Block(blockID)
+			return h.call(code, m, x, cpu, irqp, jl)
+		})
+	} else {
+		m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
+			return h.call(code, m, x, cpu, irqp, jl)
+		})
+	}
 	h.stats.Compiled++
 	h.stats.Live = len(h.slots)
 	h.stats.WasmBytes += len(module)

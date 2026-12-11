@@ -119,3 +119,52 @@ func TestCacheConcurrent(t *testing.T) {
 		t.Fatalf("expected cache hits under concurrent load; stats=%+v", st)
 	}
 }
+
+func TestBlockIDMatchesCachedCode(t *testing.T) {
+	requireNative(t)
+	cache := NewCache(4)
+	t.Cleanup(func() {
+		if err := cache.Close(); err != nil {
+			t.Errorf("cache close: %v", err)
+		}
+	})
+
+	mod1 := assembleModule(nil, []byte{opI64Const, 11, opEnd}, 1, false)
+	mod2 := assembleModule(nil, []byte{opI64Const, 22, opEnd}, 1, false)
+
+	want1 := BlockID(mod1)
+	want2 := BlockID(mod2)
+	if want1 == 0 || want2 == 0 || want1 == want2 {
+		t.Fatalf("BlockID(mod1)=%#x BlockID(mod2)=%#x; want distinct non-zero IDs", want1, want2)
+	}
+
+	h1, hit, err := cache.GetOrCompile(mod1, genMemSize)
+	if err != nil || hit {
+		t.Fatalf("first GetOrCompile(mod1): hit=%v err=%v", hit, err)
+	}
+	defer h1.Release()
+	if got := h1.BlockID(); got != want1 {
+		t.Fatalf("miss h1.BlockID() = %#x, want %#x", got, want1)
+	}
+
+	h1Hit, hit, err := cache.GetOrCompile(mod1, genMemSize)
+	if err != nil || !hit {
+		t.Fatalf("second GetOrCompile(mod1): hit=%v err=%v", hit, err)
+	}
+	defer h1Hit.Release()
+	if got := h1Hit.BlockID(); got != want1 {
+		t.Fatalf("hit h1Hit.BlockID() = %#x, want %#x", got, want1)
+	}
+
+	if err := cache.Close(); err != nil {
+		t.Fatal(err)
+	}
+	hClosed, _, err := cache.GetOrCompile(mod2, genMemSize)
+	if err != nil {
+		t.Fatalf("GetOrCompile on closed cache: %v", err)
+	}
+	defer hClosed.Release()
+	if got := hClosed.BlockID(); got != want2 {
+		t.Fatalf("closed-cache hClosed.BlockID() = %#x, want %#x", got, want2)
+	}
+}

@@ -1,6 +1,14 @@
 package linux
 
-import "github.com/goccy/go-linux/internal/jit"
+import (
+	"github.com/goccy/go-linux/internal/jit"
+	"github.com/goccy/go-linux/internal/kernel"
+)
+
+// BlockHook receives the stable 64-bit identifier of each JIT-compiled
+// guest block before it executes. Implementations should use pointer
+// receivers so CPUConfig remains comparable.
+type BlockHook = kernel.BlockHook
 
 // JITCache is a thread-safe, reference-counted cache of compiled guest
 // CPU native code shared across machines (including Restore) via

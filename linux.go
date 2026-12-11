@@ -95,6 +95,11 @@ type CPUConfig struct {
 	// code across machines (including Restore and Reset) so hot guest
 	// blocks are compiled once per cache instead of per machine.
 	JITCache *JITCache
+	// Blocks, if non-nil and JIT is enabled, is called before each
+	// JIT-compiled block runs. Nil incurs zero overhead. Only hot
+	// JIT-compiled blocks are observed; cold interpreted blocks and
+	// platforms without the JIT are not reported.
+	Blocks BlockHook
 }
 
 // NetworkConfig is the network access of a machine: allow rules and
@@ -323,6 +328,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
 		JIT:                config.CPU.JIT,
+		Blocks:             config.CPU.Blocks,
 		RandomizeAddresses: config.System.RandomizeAddresses,
 	}
 	if config.CPU.JITCache != nil {

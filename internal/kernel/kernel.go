@@ -54,6 +54,9 @@ type Config struct {
 	// JITCache, if non-nil and JIT is enabled, shares compiled native
 	// code across kernel instances.
 	JITCache *jit.Cache
+	// Blocks, if non-nil and JIT is enabled, is called before each
+	// JIT-compiled guest block runs.
+	Blocks BlockHook
 }
 
 // ExitKind says how a kernel run ended.

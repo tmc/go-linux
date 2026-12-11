@@ -191,6 +191,7 @@ func (vm *Machine) Reset(s *Snapshot) error {
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
 		JIT:                config.CPU.JIT,
+		Blocks:             config.CPU.Blocks,
 		RandomizeAddresses: config.System.RandomizeAddresses,
 	}
 	if config.CPU.JITCache != nil {
