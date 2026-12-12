@@ -88,6 +88,10 @@ var ErrSnapshotBlocked = errors.New("linux: a program of the guest could not be 
 // whole size, and not the guest's cache of Image files, which the
 // guest drops for it and reads again when it needs them.
 func (vm *Machine) Snapshot(ctx context.Context) (*Snapshot, error) {
+	image, err := identify(vm.config.Image)
+	if err != nil {
+		return nil, err
+	}
 	// The kernel takes a snapshot request only once it has booted; the
 	// guest's session service answering says that it has.
 	conn, err := vm.dialSession(ctx)
@@ -109,7 +113,7 @@ func (vm *Machine) Snapshot(ctx context.Context) (*Snapshot, error) {
 		}
 		return nil, err
 	}
-	s := &Snapshot{kernel: snap, image: vm.imageID}
+	s := &Snapshot{kernel: snap, image: image}
 	for _, m := range vm.config.Mounts {
 		s.mounts = append(s.mounts, path.Clean(m.Path))
 	}
@@ -183,12 +187,15 @@ func (vm *Machine) Reset(s *Snapshot) error {
 // of tearing down and re-reserving them.
 //
 // Compared to Restore, ResetWith keeps the machine's existing
-// Network.Join membership: config.Network.Join, Name, Aliases, and
-// Disconnected must match the machine's current Config. As with
-// Restore, config.Image must match the image s was saved with,
-// config.Limits.MemoryBytes must be zero or equal to s.MemoryBytes(),
-// and config.Network may allow traffic only if s had a network.
-// Changing Network.Join membership requires Restore.
+// Network.Join membership and extra Disks geometry: config.Network.Join,
+// Name, Aliases, and Disconnected must match the machine's current
+// Config, and config.Disks must have the same count, sizes, and
+// read-only vs read-write mode (disk backing Readers/Writers may be
+// swapped). As with Restore, config.Image must match the image s was
+// saved with, config.Limits.MemoryBytes must be zero or equal to
+// s.MemoryBytes(), and config.Network may allow traffic only if s had a
+// network. Changing Network.Join membership or disk geometry requires
+// Restore.
 //
 // Mounts, Programs, CPU, Process, Limits (other than MemoryBytes),
 // System, and network egress rules (Allow, Deny, Permit, Connect) may
@@ -224,11 +231,21 @@ func (vm *Machine) ResetWith(s *Snapshot, config Config) error {
 	if err := validateResetNetwork(vm.config.Network, config.Network); err != nil {
 		return err
 	}
+	if err := validateResetDisks(vm.config.Disks, config.Disks); err != nil {
+		return err
+	}
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
+		StepLimit:          config.Limits.StepLimit,
 		JIT:                config.CPU.JIT,
+		Syscalls:           config.CPU.Syscalls,
 		Blocks:             config.CPU.Blocks,
 		RandomizeAddresses: config.System.RandomizeAddresses,
+		Deterministic:      config.System.Deterministic,
+		Seed:               config.System.Seed,
+		Rand:               config.System.Rand,
+		Clock:              config.System.Clock,
+		OnFallback:         config.System.OnFallback,
 	}
 	if config.CPU.JITCache != nil {
 		cfg.JITCache = config.CPU.JITCache.cache
@@ -363,6 +380,27 @@ func validateResetNetwork(cur, next NetworkConfig) error {
 	}
 	if cur.Disconnected != next.Disconnected {
 		return errors.New("linux: ResetWith cannot change Network.Disconnected")
+	}
+	return nil
+}
+
+// validateResetDisks reports whether next changes the extra block disk
+// geometry (count, size, or read-only vs read-write mode) from cur, or
+// provides a disk with a nil Reader.
+func validateResetDisks(cur, next []Disk) error {
+	if len(cur) != len(next) {
+		return fmt.Errorf("linux: ResetWith cannot change disk count (%d to %d)", len(cur), len(next))
+	}
+	for i := range cur {
+		if next[i].Reader == nil {
+			return fmt.Errorf("linux: ResetWith disk %d has nil Reader", i)
+		}
+		if cur[i].Size != next[i].Size {
+			return fmt.Errorf("linux: ResetWith cannot change disk %d size (%d to %d)", i, cur[i].Size, next[i].Size)
+		}
+		if (cur[i].Writer != nil) != (next[i].Writer != nil) {
+			return fmt.Errorf("linux: ResetWith cannot change disk %d writability", i)
+		}
 	}
 	return nil
 }

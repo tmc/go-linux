@@ -395,6 +395,7 @@ func (k *Kernel) Close() error {
 		k.starting.Unlock() //nolint:staticcheck // empty on purpose (SA2001): it waits for a Run that is starting
 		k.tasks.running.Wait()
 		k.jit.release(k.mod)
+		k.sys.restore(k.mod)
 		// Where the guest's memory is address space reserved for its
 		// largest size plus guard pages (Unix), it goes back now rather
 		// than when the garbage collector gets to the instance.
@@ -434,6 +435,7 @@ func (k *Kernel) stopAndTakeState() ([]byte, *base.Module) {
 		k.starting.Unlock() //nolint:staticcheck // empty on purpose (SA2001): it waits for a Run that is starting
 		k.tasks.running.Wait()
 		k.jit.release(k.mod)
+		k.sys.restore(k.mod)
 		if k.mappedMem != nil {
 			k.mappedMemCleanup.Stop()
 			k.mappedMemCleanup = runtime.Cleanup{}

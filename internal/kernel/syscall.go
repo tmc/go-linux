@@ -141,6 +141,20 @@ func installSyscallHook(m *base.Module, hook SyscallHook) (*syscalls, error) {
 	return s, nil
 }
 
+// restore puts the original unwrapped system call entries back into
+// m.T0 so m can be reused across an in-place Reset without retaining
+// the previous kernel's hook.
+func (s *syscalls) restore(m *base.Module) {
+	if s == nil || m == nil {
+		return
+	}
+	for nr, slot := range s.slot {
+		if slot >= 0 && slot < len(m.T0) && s.orig[nr] != nil {
+			m.T0[slot] = s.orig[nr]
+		}
+	}
+}
+
 // call runs one system call through the hook.
 func (s *syscalls) call(m *base.Module, regs int64, slot int, orig syscallFunc) int64 {
 	r := m.Memory[uint32(regs):]

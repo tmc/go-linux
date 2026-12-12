@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	linux "github.com/goccy/go-linux"
 	"github.com/goccy/go-linux/net"
@@ -367,6 +371,212 @@ func TestResetWithAfterCloseReturnsErrStopped(t *testing.T) {
 	}
 	if err := m.ResetWith(snap, linux.Config{}); !errors.Is(err, linux.ErrStopped) {
 		t.Errorf("ResetWith after Close = %v, want ErrStopped", err)
+	}
+}
+
+type resetSyscallCounter struct {
+	enters atomic.Int64
+}
+
+func (c *resetSyscallCounter) Enter(*linux.Syscall) bool {
+	c.enters.Add(1)
+	return false
+}
+
+func (c *resetSyscallCounter) Exit(*linux.Syscall) {}
+
+type resetBlockCounter struct {
+	calls atomic.Int64
+}
+
+func (c *resetBlockCounter) Block(uint64) {
+	c.calls.Add(1)
+}
+
+func TestResetWithVariesSeedSyscallsBlocksStepLimitAndMounts(t *testing.T) {
+	vm := boot(t, linux.Config{
+		System: linux.SystemConfig{Deterministic: true, Seed: 1},
+	})
+	snap := snapshot(t, vm)
+	if err := snap.PrepareCoW(); err != nil {
+		t.Fatalf("PrepareCoW: %v", err)
+	}
+
+	cache := linux.NewJITCache()
+	t.Cleanup(func() {
+		if err := cache.Close(); err != nil {
+			t.Errorf("cache.Close: %v", err)
+		}
+	})
+
+	const workload = `i=0; s=0; while [ $i -lt 2000 ]; do s=$((s + i*i % 7)); i=$((i+1)); done; echo sum=$s`
+	jitSupported := runtime.GOARCH == "arm64" && (runtime.GOOS == "linux" || runtime.GOOS == "darwin")
+
+	sys1 := &resetSyscallCounter{}
+	blk1 := &resetBlockCounter{}
+	cfg1 := linux.Config{
+		CPU: linux.CPUConfig{
+			JIT:      true,
+			JITCache: cache,
+			Syscalls: sys1,
+			Blocks:   blk1,
+		},
+		System: linux.SystemConfig{Deterministic: true, Seed: 111},
+		Mounts: []linux.Mount{{Path: "/work", FS: fstest.MapFS{"case": {Data: []byte("one\n")}}, ReadOnly: true}},
+	}
+	m := restore(t, snap, cfg1)
+	if got := output(t, m, "cat /work/case"); got != "one\n" {
+		t.Fatalf("cfg1 mount = %q, want one", got)
+	}
+	rand1 := output(t, m, "od -An -tx1 -N16 /dev/urandom")
+	wantSum := output(t, m, workload)
+	if sys1.enters.Load() == 0 {
+		t.Fatal("sys1 saw 0 syscalls")
+	}
+	if jitSupported && blk1.calls.Load() == 0 {
+		t.Fatal("blk1 saw 0 block calls on arm64")
+	}
+
+	// ResetWith varying Seed, Syscalls, Blocks, and Mounts.
+	sys2 := &resetSyscallCounter{}
+	blk2 := &resetBlockCounter{}
+	cfg2 := linux.Config{
+		CPU: linux.CPUConfig{
+			JIT:      true,
+			JITCache: cache,
+			Syscalls: sys2,
+			Blocks:   blk2,
+		},
+		System: linux.SystemConfig{Deterministic: true, Seed: 222},
+		Mounts: []linux.Mount{{Path: "/work", FS: fstest.MapFS{"case": {Data: []byte("two\n")}}, ReadOnly: true}},
+	}
+	if err := m.ResetWith(snap, cfg2); err != nil {
+		t.Fatalf("ResetWith cfg2: %v", err)
+	}
+	sys1After := sys1.enters.Load()
+	blk1After := blk1.calls.Load()
+	if got := output(t, m, "cat /work/case"); got != "two\n" {
+		t.Fatalf("cfg2 mount = %q, want two", got)
+	}
+	rand2 := output(t, m, "od -An -tx1 -N16 /dev/urandom")
+	if rand2 == rand1 {
+		t.Fatalf("Seed 222 produced identical /dev/urandom %q as Seed 111", rand2)
+	}
+	if got := output(t, m, workload); got != wantSum {
+		t.Fatalf("cfg2 workload = %q, want %q", got, wantSum)
+	}
+	if sys2.enters.Load() == 0 {
+		t.Fatal("sys2 saw 0 syscalls after ResetWith")
+	}
+	if sys1.enters.Load() != sys1After {
+		t.Fatalf("sys1 still invoked after ResetWith: before=%d after=%d", sys1After, sys1.enters.Load())
+	}
+	if jitSupported && blk2.calls.Load() == 0 {
+		t.Fatal("blk2 saw 0 block calls after ResetWith on arm64")
+	}
+	if blk1.calls.Load() != blk1After {
+		t.Fatalf("blk1 still invoked after ResetWith: before=%d after=%d", blk1After, blk1.calls.Load())
+	}
+
+	// ResetWith back to Seed 111 reproduces rand1 deterministically.
+	if err := m.ResetWith(snap, linux.Config{
+		System: linux.SystemConfig{Deterministic: true, Seed: 111},
+		Mounts: []linux.Mount{{Path: "/work", FS: fstest.MapFS{"case": {Data: []byte("three\n")}}, ReadOnly: true}},
+	}); err != nil {
+		t.Fatalf("ResetWith seed 111: %v", err)
+	}
+	if got := output(t, m, "cat /work/case"); got != "three\n" {
+		t.Fatalf("cfg3 mount = %q, want three", got)
+	}
+	if got := output(t, m, "od -An -tx1 -N16 /dev/urandom"); got != rand1 {
+		t.Fatalf("ResetWith Seed 111 /dev/urandom = %q, want %q", got, rand1)
+	}
+
+	// ResetWith a tight StepLimit stops a busy loop with ErrStepLimit.
+	if err := m.ResetWith(snap, linux.Config{
+		Limits: linux.Limits{StepLimit: 2_000_000},
+		System: linux.SystemConfig{Deterministic: true, Seed: 333},
+	}); err != nil {
+		t.Fatalf("ResetWith StepLimit: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := m.Exec(ctx, "sh", "-c", "while true; do :; done")
+	if !errors.Is(err, linux.ErrStepLimit) {
+		t.Fatalf("busy loop under StepLimit = %v, want ErrStepLimit", err)
+	}
+	if m.Steps() == 0 {
+		t.Fatal("Steps() = 0 after hitting StepLimit")
+	}
+}
+
+func TestResetWithDisksGeometryValidation(t *testing.T) {
+	const diskSize = 64 * 1024
+	disk1 := &memDisk{data: make([]byte, diskSize)}
+	copy(disk1.data, "disk-one")
+
+	baseCfg := linux.Config{
+		Disks: []linux.Disk{{Reader: disk1, Writer: disk1, Size: diskSize}},
+	}
+	vm := boot(t, baseCfg)
+	snap := snapshot(t, vm)
+	if err := snap.PrepareCoW(); err != nil {
+		t.Fatalf("PrepareCoW: %v", err)
+	}
+
+	m := restore(t, snap, baseCfg)
+	output(t, m, "echo alive > /tmp/alive")
+
+	invalid := []struct {
+		name  string
+		disks []linux.Disk
+	}{
+		{
+			name:  "drop disk",
+			disks: nil,
+		},
+		{
+			name: "extra disk",
+			disks: []linux.Disk{
+				{Reader: disk1, Writer: disk1, Size: diskSize},
+				{Reader: disk1, Writer: disk1, Size: diskSize},
+			},
+		},
+		{
+			name:  "different size",
+			disks: []linux.Disk{{Reader: &memDisk{data: make([]byte, diskSize*2)}, Writer: &memDisk{data: make([]byte, diskSize*2)}, Size: diskSize * 2}},
+		},
+		{
+			name:  "read-only mismatch",
+			disks: []linux.Disk{{Reader: disk1, Size: diskSize}},
+		},
+		{
+			name:  "nil reader",
+			disks: []linux.Disk{{Writer: disk1, Size: diskSize}},
+		},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := m.ResetWith(snap, linux.Config{Disks: tc.disks}); err == nil {
+				t.Fatalf("ResetWith(%s) succeeded, want error", tc.name)
+			}
+			if got := output(t, m, "cat /tmp/alive"); got != "alive\n" {
+				t.Fatalf("after rejected ResetWith(%s): /tmp/alive = %q, want alive", tc.name, got)
+			}
+		})
+	}
+
+	// Swapping to a fresh backing disk with identical geometry succeeds.
+	disk2 := &memDisk{data: make([]byte, diskSize)}
+	copy(disk2.data, "disk-two")
+	if err := m.ResetWith(snap, linux.Config{
+		Disks: []linux.Disk{{Reader: disk2, Writer: disk2, Size: diskSize}},
+	}); err != nil {
+		t.Fatalf("ResetWith matching disk geometry: %v", err)
+	}
+	got := output(t, m, "dd if=/dev/wda bs=8 count=1 2>/dev/null")
+	if !strings.HasPrefix(got, "disk-two") {
+		t.Fatalf("/dev/wda = %q, want prefix disk-two", got)
 	}
 }
 

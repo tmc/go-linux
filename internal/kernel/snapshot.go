@@ -334,6 +334,14 @@ func validateRestore(cfg *Config, s *Snapshot) error {
 		}
 		return errors.New("kernel: the snapshot has no network device, the configuration has one")
 	}
+	if len(cfg.Disks) > maxDisks {
+		return fmt.Errorf("kernel: %d disks given, the kernel takes at most %d", len(cfg.Disks), maxDisks)
+	}
+	for i, disk := range cfg.Disks {
+		if disk.Reader == nil || disk.Size <= 0 || disk.Size%blockSectorSize != 0 {
+			return fmt.Errorf("kernel: disk %d needs a Reader and a size that is a positive multiple of %d bytes", i, blockSectorSize)
+		}
+	}
 	return nil
 }
 
@@ -369,6 +377,15 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 		if err != nil {
 			base.UnmapMemory(mapped) //nolint:errcheck // returning the instantiation error
 			return nil, err
+		}
+		if cfg.Syscalls != nil {
+			if k.sys, err = installSyscallHook(mod, cfg.Syscalls); err != nil {
+				base.UnmapMemory(mapped) //nolint:errcheck // returning the hook error
+				return nil, err
+			}
+		}
+		if cfg.StepLimit > 0 {
+			mod.SetStepLimit(cfg.StepLimit)
 		}
 		k.mod = mod
 		k.mappedMem = mapped
@@ -433,6 +450,15 @@ func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte, reuse *
 			base.UnmapMemory(mem) //nolint:errcheck // returning the instantiation error
 			return nil, err
 		}
+	}
+	if cfg.Syscalls != nil {
+		if k.sys, err = installSyscallHook(mod, cfg.Syscalls); err != nil {
+			base.UnmapMemory(mem) //nolint:errcheck // returning the hook error
+			return nil, err
+		}
+	}
+	if cfg.StepLimit > 0 {
+		mod.SetStepLimit(cfg.StepLimit)
 	}
 	k.mod = mod
 	k.mappedMem = mem
