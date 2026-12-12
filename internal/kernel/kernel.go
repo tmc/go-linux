@@ -49,6 +49,9 @@ type Config struct {
 	// jit.go). It takes effect only where package jit runs: arm64 on
 	// Linux and macOS, in a process that may map memory executable.
 	JIT bool
+	// StepLimit, if non-zero, caps the number of WebAssembly steps the
+	// kernel may execute before stopping with ErrStepLimit.
+	StepLimit uint64
 }
 
 // ExitKind says how a kernel run ended.
@@ -72,6 +75,9 @@ type Result struct {
 	// Message is the panic text for ExitPanic.
 	Message string
 }
+
+// ErrStepLimit reports a kernel that reached Config.StepLimit.
+var ErrStepLimit = errors.New("kernel: step limit reached")
 
 // Kernel is one booted (or bootable) kernel instance.
 type Kernel struct {
@@ -175,6 +181,9 @@ func New(cfg Config) (*Kernel, error) {
 	if grow := (size - linuxwasm2go.InitialMemoryBytes) / pageSize; linuxwasm2go.GrowMemory(mod, int32(grow)) < 0 {
 		return nil, fmt.Errorf("kernel: cannot give the guest %d bytes of memory", size)
 	}
+	if cfg.StepLimit > 0 {
+		mod.SetStepLimit(cfg.StepLimit)
+	}
 	k.mod = mod
 	return k, nil
 }
@@ -250,6 +259,14 @@ func (k *Kernel) Close() error {
 
 // Done is closed once the kernel has exited, panicked or was stopped.
 func (k *Kernel) Done() <-chan struct{} { return k.done }
+
+// Steps returns the number of WebAssembly steps the kernel has executed.
+func (k *Kernel) Steps() uint64 {
+	if k.mod == nil {
+		return 0
+	}
+	return k.mod.Steps()
+}
 
 // Input queues console input for the guest.
 func (k *Kernel) Input(p []byte) {

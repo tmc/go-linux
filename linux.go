@@ -177,6 +177,10 @@ type Limits struct {
 	// Config's Programs at once. Zero is DefaultMaxHostPrograms. A
 	// process over the limit ends with exit code 126.
 	MaxHostPrograms int
+	// StepLimit, if non-zero, caps the number of guest WebAssembly steps
+	// the machine may execute before stopping with an error wrapping
+	// ErrStepLimit and ErrStopped.
+	StepLimit uint64
 }
 
 // DefaultMemoryBytes is the RAM of a machine whose Config sets none.
@@ -315,6 +319,7 @@ func hostEgress(access *netrule.Access, hooks egress.Hooks) netstack.Backend {
 func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egress.Hooks) netstack.Backend) (*Machine, error) {
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
+		StepLimit:          config.Limits.StepLimit,
 		JIT:                config.CPU.JIT,
 		RandomizeAddresses: config.System.RandomizeAddresses,
 	}
@@ -464,11 +469,19 @@ func (vm *Machine) Close() error {
 	return vm.closeErr
 }
 
+// Steps returns the number of WebAssembly steps the machine's kernel
+// has executed.
+func (vm *Machine) Steps() uint64 {
+	return vm.kernel.Steps()
+}
+
 // stopped describes a machine that has ended, as an error wrapping
 // ErrStopped.
 func (vm *Machine) stopped() error {
 	<-vm.ran
 	switch {
+	case errors.Is(vm.fault, kernel.ErrStepLimit):
+		return fmt.Errorf("%w: %w", ErrStopped, ErrStepLimit)
 	case vm.fault != nil:
 		return fmt.Errorf("%w: %w", ErrStopped, vm.fault)
 	case vm.exit.Kind == kernel.ExitPanic:
@@ -517,6 +530,9 @@ type Result struct {
 // ErrOutputLimit reports a program hung up because it wrote more than
 // Limits.MaxExecOutputBytes.
 var ErrOutputLimit = errors.New("linux: the program's output exceeds Limits.MaxExecOutputBytes")
+
+// ErrStepLimit reports a machine that reached Limits.StepLimit.
+var ErrStepLimit = errors.New("linux: step limit reached")
 
 // Exec runs a program to its end and returns its output. A program
 // that exits with a non-zero code is a Result, not an error.
