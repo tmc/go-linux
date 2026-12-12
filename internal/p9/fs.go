@@ -99,6 +99,13 @@ type FS interface {
 	StatFS() (StatFS, error)
 }
 
+// DirSyncer is an FS that makes a directory's entries durable when the
+// guest calls fsync on the directory. A regular file is synced through
+// its File's Sync.
+type DirSyncer interface {
+	SyncDir(path string) error
+}
+
 // File is an open regular file. It keeps working after its path was
 // renamed or removed.
 type File interface {

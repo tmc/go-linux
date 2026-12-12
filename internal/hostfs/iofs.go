@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +18,9 @@ import (
 // optional and found by its signature, which uses only standard types,
 // so a file system needs no import of this module to offer them.
 type (
+	openFileFS interface {
+		OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error)
+	}
 	writeFileFS interface {
 		WriteFile(name string, data []byte, perm fs.FileMode) error
 	}
@@ -40,6 +45,15 @@ type (
 	chtimesFS interface {
 		Chtimes(name string, atime, mtime time.Time) error
 	}
+	syncFS interface {
+		Sync(name string) error
+	}
+	truncater interface {
+		Truncate(size int64) error
+	}
+	syncer interface {
+		Sync() error
+	}
 )
 
 // MaxBufferedBytes bounds the content of the files the guest has open
@@ -57,7 +71,8 @@ const MaxBufferedBytes = 256 << 20
 //
 // The guest can change what the file system has a method for:
 //
-//	WriteFile(name string, data []byte, perm fs.FileMode) error  // create and write files
+//	OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error)  // create and stream-write files
+//	WriteFile(name string, data []byte, perm fs.FileMode) error         // create and write whole files
 //	Mkdir(name string, perm fs.FileMode) error
 //	Remove(name string) error
 //	Rename(oldname, newname string) error
@@ -65,12 +80,17 @@ const MaxBufferedBytes = 256 << 20
 //	Link(oldname, newname string) error
 //	Chmod(name string, mode fs.FileMode) error
 //	Chtimes(name string, atime, mtime time.Time) error
+//	Sync(name string) error  // the guest's fsync of a file or directory
 //
 // A change without its method fails with EROFS (a symbolic link with
 // EOPNOTSUPP, a hard link with EPERM), except that a change of mode or
 // times is accepted and has no effect, as on file systems that store
-// neither.
+// neither, and an fsync without Sync succeeds.
 //
+// OpenFile, if present, is preferred over WriteFile: the returned
+// fs.File is used through its optional io.ReaderAt (or io.Seeker),
+// io.WriterAt, Truncate(int64) error and Sync() error (falling back to
+// FS.Sync) methods without buffering the file in memory.
 // WriteFile replaces a whole file, so a file open for writing is held
 // in memory and written out whole at each of the guest's writes: every
 // write reaches the file system before the guest's write returns, at
@@ -123,6 +143,9 @@ func (s *ioFS) Open(path string, flags p9.OpenFlags) (p9.File, error) {
 			return nil, err
 		}
 		return &readFile{fsys: s.fsys, name: name, f: f}, nil
+	}
+	if of, ok := s.fsys.(openFileFS); ok {
+		return s.openStream(of, name, openFlagsOf(flags), 0)
 	}
 	w, ok := s.fsys.(writeFileFS)
 	if !ok {
@@ -195,11 +218,14 @@ func (s *ioFS) detach(name string) {
 }
 
 func (s *ioFS) Create(path string, perm uint32) (p9.File, error) {
+	name := rel(path)
+	if of, ok := s.fsys.(openFileFS); ok {
+		return s.openStream(of, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, fs.FileMode(perm).Perm())
+	}
 	w, ok := s.fsys.(writeFileFS)
 	if !ok {
 		return nil, p9.EROFS
 	}
-	name := rel(path)
 	if _, err := fs.Lstat(s.fsys, name); err == nil {
 		return nil, p9.EEXIST
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -329,6 +355,17 @@ func (s *ioFS) SetAttr(path string, attr p9.SetAttr) error {
 
 func (s *ioFS) StatFS() (p9.StatFS, error) { return p9.StatFS{}, nil }
 
+func (s *ioFS) SyncDir(path string) error { return syncName(s.fsys, rel(path)) }
+
+// syncName calls the file system's Sync, if it has one, for name: ""
+// is a file whose name was removed, which nothing can make durable.
+func syncName(fsys fs.FS, name string) error {
+	if s, ok := fsys.(syncFS); ok && name != "" {
+		return s.Sync(name)
+	}
+	return nil
+}
+
 // bufferedFile is one open of a file open for writing.
 type bufferedFile struct {
 	fs  *ioFS
@@ -419,7 +456,14 @@ func (f *bufferedFile) Stat() (p9.Attr, error) {
 	return a, nil
 }
 
-func (f *bufferedFile) Sync() error { return nil }
+// Sync has nothing to write first: each write reached WriteFile as it
+// was made.
+func (f *bufferedFile) Sync() error {
+	f.fs.mu.Lock()
+	name := f.buf.name
+	f.fs.mu.Unlock()
+	return syncName(f.fs.fsys, name)
+}
 
 func (f *bufferedFile) Close() error {
 	f.fs.mu.Lock()
@@ -490,7 +534,7 @@ func readFull(f io.Reader, p []byte) (int, error) {
 
 func (r *readFile) WriteAt([]byte, int64) (int, error) { return 0, p9.EBADF }
 func (r *readFile) Truncate(uint64) error              { return p9.EBADF }
-func (r *readFile) Sync() error                        { return nil }
+func (r *readFile) Sync() error                        { return syncName(r.fsys, r.name) }
 
 func (r *readFile) Stat() (p9.Attr, error) {
 	r.mu.Lock()
@@ -506,4 +550,120 @@ func (r *readFile) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.f.Close()
+}
+
+// openFlagsOf converts p9.OpenFlags to os.OpenFile flags. Append is
+// omitted because the guest supplies the append offset in Twrite and
+// os.File.WriteAt rejects O_APPEND with EINVAL.
+func openFlagsOf(flags p9.OpenFlags) int {
+	flag := os.O_RDONLY
+	switch {
+	case flags.Write && flags.Read:
+		flag = os.O_RDWR
+	case flags.Write:
+		flag = os.O_WRONLY
+	}
+	if flags.Truncate {
+		flag |= os.O_TRUNC
+	}
+	return flag
+}
+
+func (s *ioFS) openStream(of openFileFS, name string, flag int, perm fs.FileMode) (p9.File, error) {
+	f, err := of.OpenFile(name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = p9.EPERM
+		if fi.IsDir() {
+			err = p9.EISDIR
+		}
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return &streamFile{fsys: s.fsys, name: name, f: f}, nil
+}
+
+// streamFile is a writable file opened through an io/fs.FS's OpenFile
+// method: reads, writes, truncation and sync go directly to the open
+// handle without buffering the file in memory.
+type streamFile struct {
+	fsys fs.FS
+	name string
+
+	mu sync.Mutex
+	f  fs.File
+}
+
+func (f *streamFile) ReadAt(p []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if at, ok := f.f.(io.ReaderAt); ok {
+		return at.ReadAt(p, off)
+	}
+	if seeker, ok := f.f.(io.Seeker); ok {
+		if _, err := seeker.Seek(off, io.SeekStart); err != nil {
+			if info, statErr := f.f.Stat(); statErr == nil && off >= info.Size() {
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		return readFull(f.f, p)
+	}
+	return 0, p9.EBADF
+}
+
+func (f *streamFile) WriteAt(p []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if off < 0 {
+		return 0, p9.EINVAL
+	}
+	w, ok := f.f.(io.WriterAt)
+	if !ok {
+		return 0, p9.EBADF
+	}
+	return w.WriteAt(p, off)
+}
+
+func (f *streamFile) Truncate(size uint64) error {
+	if size > math.MaxInt64 {
+		return p9.EFBIG
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.f.(truncater)
+	if !ok {
+		return p9.EOPNOTSUPP
+	}
+	return t.Truncate(int64(size))
+}
+
+func (f *streamFile) Stat() (p9.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fi, err := f.f.Stat()
+	if err != nil {
+		return p9.Attr{}, err
+	}
+	return attrOf(fi), nil
+}
+
+func (f *streamFile) Sync() error {
+	f.mu.Lock()
+	if s, ok := f.f.(syncer); ok {
+		defer f.mu.Unlock()
+		return s.Sync()
+	}
+	f.mu.Unlock()
+	return syncName(f.fsys, f.name)
+}
+
+func (f *streamFile) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.f.Close()
 }
