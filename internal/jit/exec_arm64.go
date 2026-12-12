@@ -39,8 +39,10 @@ type Code struct {
 	// recycled: the code's addresses held other code before, which a
 	// CPU may have fetched; calls run an instruction barrier first.
 	recycled bool
-	// minMemory is Program.MinMemory.
-	minMemory uint64
+	// minMemory is Program.MinMemory; minCallMem is max(8, minMemory)
+	// so Call checks both in one comparison.
+	minMemory  uint64
+	minCallMem uint64
 	// source is Program.source, and checked its code without
 	// parameter bases, compiled when this code first returns
 	// statusRecheck.
@@ -66,6 +68,7 @@ func Load(p *Program) (*Code, error) {
 		return nil, err
 	}
 	c.minMemory = p.MinMemory
+	c.minCallMem = max(8, p.MinMemory)
 	c.source = p.source
 	return c, nil
 }
@@ -124,26 +127,81 @@ func (c *Code) Free() {
 // has spent its budget it returns to Go, which calls yield, when not
 // nil, and resumes it: yield may panic to abandon the call.
 func (c *Code) Call(fr *Frame, mem []byte, args [NumParams]int64, yield func()) (int64, error) {
-	if c.mem == nil {
-		panic("jit: call of freed code")
-	}
-	if len(mem) < 8 || uint64(len(mem)) < c.minMemory {
-		return 0, fmt.Errorf("jit: a memory of %d bytes for code compiled for %d", len(mem), c.minMemory)
-	}
-	for i, a := range args {
-		fr[i] = uint64(a)
-	}
-	base := unsafe.Pointer(unsafe.SliceData(mem))
-	limit := uint64(len(mem)) - 8
-	run := c
 	entry := c.entry
+	if entry == 0 {
+		panicFreed()
+	}
+	n := uint64(len(mem))
+	if n < c.minCallMem {
+		return 0, c.errMemory(len(mem))
+	}
+	fr[0] = uint64(args[0])
+	fr[1] = uint64(args[1])
+	fr[2] = uint64(args[2])
+	fr[3] = uint64(args[3])
+	base := unsafe.Pointer(unsafe.SliceData(mem))
+	limit := n - 8
+	var r0, r1 uint64
+	if c.recycled {
+		r0, r1 = enterSync(entry, fr, base, limit, budget)
+	} else {
+		r0, r1 = enter(entry, fr, base, limit, budget)
+	}
+	if r1 == statusReturned {
+		runtime.KeepAlive(c)
+		runtime.KeepAlive(mem)
+		return int64(r0), nil
+	}
+	return c.callSlow(fr, mem, base, limit, yield, r0, r1)
+}
+
+// Call4 is Call with its four wasm parameters passed as separate
+// arguments so register-ABI callers avoid spilling a [NumParams]int64
+// array to the stack on every invocation.
+func (c *Code) Call4(fr *Frame, mem []byte, x, cpu, irqp, jl int64, yield func()) (int64, error) {
+	entry := c.entry
+	if entry == 0 {
+		panicFreed()
+	}
+	n := uint64(len(mem))
+	if n < c.minCallMem {
+		return 0, c.errMemory(len(mem))
+	}
+	fr[0] = uint64(x)
+	fr[1] = uint64(cpu)
+	fr[2] = uint64(irqp)
+	fr[3] = uint64(jl)
+	base := unsafe.Pointer(unsafe.SliceData(mem))
+	limit := n - 8
+	var r0, r1 uint64
+	if c.recycled {
+		r0, r1 = enterSync(entry, fr, base, limit, budget)
+	} else {
+		r0, r1 = enter(entry, fr, base, limit, budget)
+	}
+	if r1 == statusReturned {
+		runtime.KeepAlive(c)
+		runtime.KeepAlive(mem)
+		return int64(r0), nil
+	}
+	return c.callSlow(fr, mem, base, limit, yield, r0, r1)
+}
+
+//go:noinline
+func panicFreed() {
+	panic("jit: call of freed code")
+}
+
+//go:noinline
+func (c *Code) errMemory(n int) error {
+	return fmt.Errorf("jit: a memory of %d bytes for code compiled for %d", n, c.minMemory)
+}
+
+//go:noinline
+func (c *Code) callSlow(fr *Frame, mem []byte, base unsafe.Pointer, limit uint64, yield func(), r0, r1 uint64) (int64, error) {
+	run := c
 	for {
-		var r0, r1 uint64
-		if run.recycled {
-			r0, r1 = enterSync(entry, fr, base, limit, budget)
-		} else {
-			r0, r1 = enter(entry, fr, base, limit, budget)
-		}
+		var entry uintptr
 		switch r1 {
 		case statusReturned:
 			runtime.KeepAlive(c)
@@ -179,6 +237,7 @@ func (c *Code) Call(fr *Frame, mem []byte, args [NumParams]int64, yield func()) 
 					return 0, err
 				}
 				c.checked.minMemory = p.MinMemory
+				c.checked.minCallMem = max(8, p.MinMemory)
 			}
 			if uint64(len(mem)) < c.checked.minMemory {
 				return 0, fmt.Errorf("jit: a memory of %d bytes for code compiled for %d", len(mem), c.checked.minMemory)
@@ -189,6 +248,11 @@ func (c *Code) Call(fr *Frame, mem []byte, args [NumParams]int64, yield func()) 
 			runtime.KeepAlive(c)
 			runtime.KeepAlive(mem)
 			return 0, Trap(r1)
+		}
+		if run.recycled {
+			r0, r1 = enterSync(entry, fr, base, limit, budget)
+		} else {
+			r0, r1 = enter(entry, fr, base, limit, budget)
 		}
 	}
 }

@@ -55,6 +55,9 @@ type jitHost struct {
 	// CPU and compiled code calls nothing, so at most one call runs at
 	// a time and they share it.
 	frame *jit.Frame
+	// yieldFn caches the h.yield method value once so compiled-code
+	// calls do not construct it per invocation.
+	yieldFn func()
 	// slots holds the slots that have a compiled function, with what
 	// the slot held before the first compile into it.
 	slots map[int32]*jitSlot
@@ -71,6 +74,7 @@ func newJITHost(k *Kernel) *jitHost {
 	h.stats.Enabled = k.cfg.JIT && jit.Available() == nil
 	if h.stats.Enabled {
 		h.frame = new(jit.Frame)
+		h.yieldFn = h.yield
 	}
 	return h
 }
@@ -137,8 +141,14 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 		h.stats.Freed++
 	}
 	s.code = code
+	frame := h.frame
+	yield := h.yieldFn
 	m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
-		return h.call(code, m, x, cpu, irqp, jl)
+		r, err := code.Call4(frame, memory(m), x, cpu, irqp, jl, yield)
+		if err != nil {
+			panic(err)
+		}
+		return r
 	})
 	h.stats.Compiled++
 	h.stats.Live = len(h.slots)
@@ -176,16 +186,6 @@ func (h *jitHost) free(m *base.Module, slot int32) {
 	delete(h.slots, slot)
 	h.stats.Freed++
 	h.stats.Live = len(h.slots)
-}
-
-// call runs a compiled function. A trap in it ends the kernel as a trap
-// in the kernel's own code does.
-func (h *jitHost) call(code *jit.Code, m *base.Module, x, cpu, irqp, jl int64) int64 {
-	r, err := code.Call(h.frame, memory(m), [jit.NumParams]int64{x, cpu, irqp, jl}, h.yield)
-	if err != nil {
-		panic(err)
-	}
-	return r
 }
 
 // yield runs each time compiled code has spent its budget, between two
