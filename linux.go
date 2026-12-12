@@ -42,6 +42,11 @@ type Config struct {
 	// programs it runs (an OCIImage, from package oci). Nil boots the
 	// base system.
 	Image Image
+	// Disks are extra block devices attached to the machine. When
+	// Image is set it is /dev/wda and Disks follow as /dev/wdb, ...;
+	// otherwise Disks start at /dev/wda. A nil slice attaches no extra
+	// block devices. Disks are re-attached across Machine.Reset.
+	Disks []Disk
 	// Mounts are the host file systems the guest sees. Without any,
 	// the machine has no access to the host's files.
 	Mounts []Mount
@@ -234,6 +239,19 @@ type Limits struct {
 // DefaultMemoryBytes is the RAM of a machine whose Config sets none.
 const DefaultMemoryBytes = 256 << 20
 
+// Disk is a host-backed block device attached to a machine via
+// [Config.Disks].
+type Disk struct {
+	// Reader holds the disk's content.
+	Reader io.ReaderAt
+	// Writer receives the guest's writes. Nil makes the disk read-only.
+	// If Writer also implements a Flush() error method, guest
+	// REQ_OP_FLUSH barriers call Flush.
+	Writer io.WriterAt
+	// Size is the disk's size in bytes, a positive multiple of 512.
+	Size int64
+}
+
 // Image is a file system image: a distribution's (an erofs or ext4
 // file system labelled kwroot, as the unkernel project publishes them),
 // or an OCIImage.
@@ -385,6 +403,9 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	}
 	if config.Image != nil {
 		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: config.Image, Size: config.Image.Size()})
+	}
+	for _, d := range config.Disks {
+		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: d.Reader, Writer: d.Writer, Size: d.Size})
 	}
 	imageID, err := identify(config.Image)
 	if err != nil {
