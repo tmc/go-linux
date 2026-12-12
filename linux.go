@@ -65,6 +65,11 @@ type Config struct {
 	CPU CPUConfig
 	// System is how the guest's system is set up when it boots.
 	System SystemConfig
+	// VsockListeners registers host AF_VSOCK listeners before the guest
+	// starts running, keyed by host port (VMADDR_CID_HOST = 2). Listeners
+	// persist across Machine.Reset. System ports 564, 1019, and 1022 are
+	// reserved.
+	VsockListeners map[uint32]func(stdnet.Conn)
 }
 
 // SystemConfig is how the guest's system is set up when it boots: for
@@ -365,6 +370,10 @@ type Machine struct {
 	// machine.
 	published sync.Mutex
 	listeners []io.Closer
+
+	// vsockMu guards vsockListeners, which persist across Reset.
+	vsockMu        sync.Mutex
+	vsockListeners map[uint32]func(stdnet.Conn)
 }
 
 // New boots a machine. Without Config.Mounts, Config.Programs and
@@ -419,6 +428,14 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	if err != nil {
 		return nil, err
 	}
+	for port, fn := range config.VsockListeners {
+		if err := validateVsockPort(port); err != nil {
+			return nil, err
+		}
+		if fn == nil {
+			return nil, fmt.Errorf("linux: vsock port %d: nil handler", port)
+		}
+	}
 	access, err := netrule.CompilePolicies(config.Network.Allow, config.Network.Deny)
 	if err != nil {
 		return nil, fmt.Errorf("linux: %w", err)
@@ -472,6 +489,15 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 		return nil, fmt.Errorf("linux: %w", err)
 	}
 	vm := &Machine{config: config, imageID: imageID, carrier: carrier, kernel: k, ran: make(chan struct{})}
+	if len(config.VsockListeners) > 0 {
+		vm.vsockListeners = make(map[uint32]func(stdnet.Conn), len(config.VsockListeners))
+		for port, fn := range config.VsockListeners {
+			if err := k.ListenVsock(port, wrapVsockHandler(fn)); err != nil {
+				return nil, errors.Join(fmt.Errorf("linux: vsock port %d: %w", port, err), k.Close())
+			}
+			vm.vsockListeners[port] = fn
+		}
+	}
 	go func() {
 		vm.exit, vm.fault = k.Run(context.Background())
 		close(vm.ran)

@@ -289,7 +289,15 @@ func (vm *Machine) ResetWith(s *Snapshot, config Config) error {
 		vm.config = config
 	}
 	vm.imageID = imageID
+	vm.vsockMu.Lock()
 	vm.kernel = k
+	for port, fn := range vm.vsockListeners {
+		if err := k.ListenVsock(port, wrapVsockHandler(fn)); err != nil {
+			vm.vsockMu.Unlock()
+			return errors.Join(fmt.Errorf("linux: vsock port %d: %w", port, err), k.Close())
+		}
+	}
+	vm.vsockMu.Unlock()
 	vm.ran = make(chan struct{})
 	vm.exit = kernel.Result{}
 	vm.fault = nil

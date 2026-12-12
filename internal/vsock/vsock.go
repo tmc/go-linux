@@ -373,6 +373,13 @@ func (h *Host) Listen(port uint32, accept func(*Conn)) (stop func(), err error) 
 	}, nil
 }
 
+// Unlisten stops listening on port; connections already accepted stay.
+func (h *Host) Unlisten(port uint32) {
+	h.mu.Lock()
+	delete(h.listeners, port)
+	h.mu.Unlock()
+}
+
 func (h *Host) forget(c *Conn) {
 	h.mu.Lock()
 	if h.conns[c.key] == c {
@@ -964,6 +971,15 @@ func (c *Conn) Reset() {
 	c.mu.Unlock()
 	c.host.forget(c)
 }
+
+// LocalPort returns the host's port for this connection.
+func (c *Conn) LocalPort() uint32 { return c.key.hostPort }
+
+// RemotePort returns the guest's port for this connection.
+func (c *Conn) RemotePort() uint32 { return c.key.guestPort }
+
+// GuestCID returns the guest's context identifier.
+func (c *Conn) GuestCID() uint64 { return c.guestCID }
 
 // String names the connection for messages.
 func (c *Conn) String() string {
