@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -39,6 +40,8 @@ import (
 //     permission to replace it is the directory's.
 type Dir struct {
 	root *os.Root
+	mu   sync.Mutex // guards q and serializes quota-tracked operations
+	q    *quota     // nil without a quota (SetQuota)
 }
 
 // OpenDir opens the host directory at path.
@@ -52,6 +55,9 @@ func OpenDir(path string) (*Dir, error) {
 
 // Close releases the directory. Mounts of it fail afterwards.
 func (d *Dir) Close() error { return d.root.Close() }
+
+// Name is the path the directory was opened with.
+func (d *Dir) Name() string { return d.root.Name() }
 
 // IOFS is the directory as a read-only io/fs.FS.
 func (d *Dir) IOFS() fs.FS { return d.root.FS() }
@@ -114,7 +120,8 @@ func entriesOf(list []fs.DirEntry) []p9.DirEntry {
 	return out
 }
 
-// open opens a regular file; anything else refuses.
+// open opens a regular file; anything else refuses. It is called with
+// d.mu held.
 func (d *Dir) open(path string, flag int, perm fs.FileMode) (p9.File, error) {
 	name, err := local(path)
 	if err != nil {
@@ -133,14 +140,18 @@ func (d *Dir) open(path string, flag int, perm fs.FileMode) (p9.File, error) {
 			err = p9.EISDIR
 		}
 	}
+	var attr p9.Attr
 	if err == nil {
-		err = namedFile(d.root, name, f)
+		attr, err = namedFile(d.root, name, f)
 	}
 	if err == nil && flag&os.O_TRUNC != 0 {
 		err = f.Truncate(0)
 	}
 	if err != nil {
 		return nil, errors.Join(err, f.Close())
+	}
+	if d.q != nil {
+		return newQuotaFile(d, f, attr), nil
 	}
 	return dirFile{f}, nil
 }
@@ -151,19 +162,19 @@ func (d *Dir) open(path string, flag int, perm fs.FileMode) (p9.File, error) {
 // name's own file only. A name that is a link now, or another file than
 // the one opened (a link the open went through was replaced since), is
 // refused.
-func namedFile(root *os.Root, name string, f *os.File) error {
+func namedFile(root *os.Root, name string, f *os.File) (p9.Attr, error) {
 	named, err := pathAttr(root, name)
 	if err != nil {
-		return err
+		return p9.Attr{}, err
 	}
 	opened, err := fileAttr(f)
 	if err != nil {
-		return err
+		return p9.Attr{}, err
 	}
 	if named.Type == p9.TypeSymlink || named.Ino != opened.Ino || named.Dev != opened.Dev {
-		return p9.ELOOP
+		return p9.Attr{}, p9.ELOOP
 	}
-	return nil
+	return opened, nil
 }
 
 // Open opens a regular file. Append is the guest's business: its
@@ -176,14 +187,37 @@ func (d *Dir) Open(path string, flags p9.OpenFlags) (p9.File, error) {
 	case flags.Write:
 		flag = os.O_WRONLY
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var freed int64
 	if flags.Truncate {
 		flag |= os.O_TRUNC
+		if d.q != nil {
+			if name, err := local(path); err == nil {
+				if fi, err := d.root.Lstat(name); err == nil && fi.Mode().IsRegular() {
+					freed = fi.Size()
+				}
+			}
+		}
 	}
-	return d.open(path, flag, 0)
+	f, err := d.open(path, flag, 0)
+	if err == nil {
+		d.q.add(-freed, 0)
+	}
+	return f, err
 }
 
 func (d *Dir) Create(path string, perm uint32) (p9.File, error) {
-	return d.open(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, fs.FileMode(perm).Perm())
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.q.grow(0, 1); err != nil {
+		return nil, err
+	}
+	f, err := d.open(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, fs.FileMode(perm).Perm())
+	if err == nil {
+		d.q.add(0, 1)
+	}
+	return f, err
 }
 
 func (d *Dir) Mkdir(path string, perm uint32) error {
@@ -191,7 +225,16 @@ func (d *Dir) Mkdir(path string, perm uint32) error {
 	if err != nil {
 		return err
 	}
-	return d.root.Mkdir(name, fs.FileMode(perm).Perm())
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.q.grow(0, 1); err != nil {
+		return err
+	}
+	if err := d.root.Mkdir(name, fs.FileMode(perm).Perm()); err != nil {
+		return err
+	}
+	d.q.add(0, 1)
+	return nil
 }
 
 // Symlink stores the target with the host's separator, so that the
@@ -208,7 +251,17 @@ func (d *Dir) Symlink(path, target string) error {
 	if (filepath.Separator != '/' && strings.ContainsRune(target, filepath.Separator)) || filepath.VolumeName(hostTarget) != "" {
 		return p9.EINVAL
 	}
-	return d.root.Symlink(hostTarget, name)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	size := int64(len(target))
+	if err := d.q.grow(size, 1); err != nil {
+		return err
+	}
+	if err := d.root.Symlink(hostTarget, name); err != nil {
+		return err
+	}
+	d.q.add(size, 1)
+	return nil
 }
 
 func (d *Dir) Readlink(path string) (string, error) {
@@ -237,14 +290,31 @@ func (d *Dir) Remove(path string, dir bool) error {
 	if err != nil {
 		return err
 	}
-	fi, err := d.root.Lstat(name)
-	if err != nil {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var removed p9.Attr
+	if d.q != nil {
+		removed, err = pathAttr(d.root, name)
+		if err != nil {
+			return err
+		}
+		if err := removalErrno(removed.Type == p9.TypeDir, dir); err != nil {
+			return err
+		}
+	} else {
+		fi, err := d.root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if err := removalErrno(fi.IsDir(), dir); err != nil {
+			return err
+		}
+	}
+	if err := d.root.Remove(name); err != nil {
 		return err
 	}
-	if err := removalErrno(fi.IsDir(), dir); err != nil {
-		return err
-	}
-	return d.root.Remove(name)
+	d.q.removed(removed)
+	return nil
 }
 
 // removalErrno is why a removal that asks for a directory (or for
@@ -268,7 +338,25 @@ func (d *Dir) Rename(from, to string) error {
 	if err != nil {
 		return err
 	}
-	return renameOver(d.root, oldName, newName)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.q == nil {
+		return renameOver(d.root, oldName, newName)
+	}
+	// A rename over another file removes that file.
+	old, oldErr := pathAttr(d.root, newName)
+	if oldErr == nil {
+		if moved, err := pathAttr(d.root, oldName); err == nil && sameAttr(moved, old) {
+			oldErr = fs.ErrNotExist
+		}
+	}
+	if err := renameOver(d.root, oldName, newName); err != nil {
+		return err
+	}
+	if oldErr == nil {
+		d.q.removed(old)
+	}
+	return nil
 }
 
 func (d *Dir) Link(target, path string) error {
@@ -280,6 +368,8 @@ func (d *Dir) Link(target, path string) error {
 	if err != nil {
 		return err
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.root.Link(oldName, newName)
 }
 
@@ -311,7 +401,9 @@ func (d *Dir) SetAttr(path string, attr p9.SetAttr) error {
 		}
 	}
 	if attr.Size != nil {
+		d.mu.Lock()
 		f, err := d.open(path, os.O_WRONLY, 0)
+		d.mu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -344,7 +436,15 @@ func timesOf(attr p9.SetAttr) (atime, mtime time.Time) {
 	return atime, mtime
 }
 
-func (d *Dir) StatFS() (p9.StatFS, error) { return statFS(d.root.Name()) }
+func (d *Dir) StatFS() (p9.StatFS, error) {
+	s, err := statFS(d.root.Name())
+	if err != nil {
+		return s, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.q.statFS(s), nil
+}
 
 // dirFile is an open host file: positional reads and writes on one
 // descriptor, which survives a rename or removal of the name.
