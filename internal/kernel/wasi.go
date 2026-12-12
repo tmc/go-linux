@@ -140,7 +140,7 @@ func (w *wasi) Clock_time_get(m *base.Module, id int32, _ int64, out int32) int3
 	if id != clockRealtime {
 		// The kernel reads the monotonic clock right before it looks
 		// at its interrupt word.
-		w.k.deliverIRQs()
+		w.k.deliverIRQs(false)
 	}
 	return errnoSuccess
 }
@@ -429,18 +429,94 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 		defer timer.Stop()
 		timeout = timer.C
 	}
-	select {
-	case <-timeout:
-		if w.k.cfg.Deterministic && earliest > 0 {
-			w.k.vclock.Add(uint64(earliest))
+	if w.k.cfg.Deterministic {
+		w.waitDeterministic(timeout, earliest)
+	} else {
+		select {
+		case <-timeout:
+		case <-w.k.wake:
+		case <-w.k.done:
+			panic(stackDropped{})
 		}
-	case <-w.k.wake:
-	case <-w.k.done:
-		panic(stackDropped{})
+		w.k.deliverIRQs(true)
 	}
-	w.k.deliverIRQs()
 	writeEvents(mem, out, nevents, w.ready(subs))
 	return errnoSuccess
+}
+
+// waitDeterministic is the idle wait of a kernel with a virtual clock,
+// which runs in lockstep with the host: what ends it must not depend on
+// how long the host's goroutines take.
+//
+// While the host is busy (a goroutine of its vsock connections that the
+// guest woke has not yet sent what it will and come back to wait for
+// the guest) the wait takes nothing: not the packets it has sent, of
+// which more may follow, and not a timer, which would then expire
+// before or after the rest. Once the host is settled the wait takes
+// what is pending, all of it; else a timer that expired, but only
+// while the host waits for the guest (a Dial, a dialed connection that
+// is open, Expect). A host that waits for nothing, as between two
+// commands, may be gone for any time, so the guest's clock stands
+// still until it is back. A host that stays busy for detHoldMax is
+// taken as settled until it settles, so that a host goroutine that
+// waits for something other than the guest cannot stop the guest; that
+// case depends on timing.
+//
+// A wait that ends at a timer moves the virtual clock to its deadline.
+func (w *wasi) waitDeterministic(timeout <-chan time.Time, earliest time.Duration) {
+	k := w.k
+	k.busyGuest.Store(false)
+	k.vsock.handOver()
+	var expired bool
+	var stuckAt *time.Timer // fires when a busy host is to be taken as settled
+	defer func() {
+		if stuckAt != nil {
+			stuckAt.Stop()
+		}
+		k.setQuiet(false)
+	}()
+	for {
+		settled, waiting := k.vsock.host.Settled()
+		if settled {
+			k.busySince = time.Time{}
+		} else if k.busySince.IsZero() {
+			k.busySince = time.Now()
+		}
+		stuck := !settled && time.Since(k.busySince) >= detHoldMax
+		if settled || stuck {
+			if k.pendingIRQs.Load() != 0 || w.stdinQueued() != 0 {
+				if stuck {
+					k.fallback("busy host: its input taken")
+				}
+				k.deliverIRQs(true)
+				return
+			}
+			if expired && (waiting || k.expected.Load() > 0) {
+				if stuck {
+					k.fallback("busy host: a timer fired")
+				}
+				k.vclock.Add(uint64(earliest))
+				return
+			}
+		} else if stuckAt == nil {
+			stuckAt = time.NewTimer(detHoldMax - time.Since(k.busySince))
+		} else {
+			stuckAt.Reset(detHoldMax - time.Since(k.busySince))
+		}
+		var stuckC <-chan time.Time
+		if stuckAt != nil {
+			stuckC = stuckAt.C
+		}
+		k.setQuiet(settled)
+		select {
+		case <-timeout:
+			expired, timeout = true, nil
+		case <-stuckC:
+		case <-k.wake:
+		case <-k.done:
+			panic(stackDropped{})
+		}
+	}
 }
 
 // Sched_yield lets the host run while guest user code is busy.
@@ -449,7 +525,7 @@ func (w *wasi) Sched_yield(_ *base.Module) int32 {
 		panic(stackDropped{})
 	}
 	runtime.Gosched()
-	w.k.deliverIRQs()
+	w.k.deliverIRQs(false)
 	return errnoSuccess
 }
 

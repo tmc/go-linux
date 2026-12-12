@@ -66,6 +66,11 @@ type Config struct {
 	// uses a fixed epoch plus the monotonic clock when Deterministic is
 	// true, or time.Now otherwise.
 	Clock func() time.Time
+	// OnFallback, if non-nil, is called with what happened each time a
+	// Deterministic kernel stops waiting for lockstep after detHoldMax
+	// and goes on in a way that depends on the host's timing. It is
+	// called from any goroutine and must not block.
+	OnFallback func(what string)
 }
 
 // ExitKind says how a kernel run ended.
@@ -116,6 +121,27 @@ type Kernel struct {
 	// pendingIRQs are interrupt bits raised by the host and not yet
 	// written into the kernel's word (see raiseIRQ).
 	pendingIRQs atomic.Uint32
+	// With cfg.Deterministic, heldSince is the host time (UnixNano)
+	// pendingIRQs last became non-zero, and admitMu is held to queue
+	// data for the guest with its interrupt and to hand both to the
+	// kernel (see deliverIRQs).
+	heldSince atomic.Int64
+	admitMu   sync.Mutex
+	// busyGuest is set, with cfg.Deterministic, from a fallback for a
+	// guest that keeps busy until its next idle wait (see deliverIRQs).
+	busyGuest atomic.Bool
+	// expected counts the host's waits for the guest that Expect
+	// began.
+	expected atomic.Int32
+	// quiet is closed while a deterministic kernel waits in its idle
+	// wait with nothing to take and the host is settled (see
+	// waitQuiet); quietMu guards it.
+	quietMu sync.Mutex
+	quiet   chan struct{}
+	// busySince is when the idle wait of a deterministic kernel last
+	// found the host busy after it was settled, zero while it is
+	// settled. Only the kernel's goroutine uses it.
+	busySince time.Time
 
 	// done is closed once the kernel has exited or was stopped. Every
 	// suspension point of the kernel watches it and unwinds its stack.
@@ -177,6 +203,7 @@ func New(cfg Config) (*Kernel, error) {
 		start:     time.Now(),
 		done:      make(chan struct{}),
 		wake:      make(chan struct{}, 1),
+		quiet:     make(chan struct{}),
 		snapshots: make(chan *snapshotRequest, 1),
 	}
 	if cfg.Rand != nil {
@@ -288,6 +315,62 @@ func (k *Kernel) Input(p []byte) {
 	k.input = append(k.input, p...)
 	k.inputMu.Unlock()
 	k.wakeIdle()
+}
+
+// Expect tells a deterministic kernel that the host waits for the guest
+// until the returned function is called, so that the guest's timers run
+// meanwhile (see waitDeterministic). Waits in a vsock Dial and on a
+// connection the host dialed need no Expect.
+func (k *Kernel) Expect() (done func()) {
+	if !k.cfg.Deterministic {
+		return func() {}
+	}
+	k.expected.Add(1)
+	k.wakeIdle()
+	return func() {
+		k.expected.Add(-1)
+		k.wakeIdle()
+	}
+}
+
+// setQuiet records whether the kernel is quiet (see waitQuiet).
+func (k *Kernel) setQuiet(quiet bool) {
+	k.quietMu.Lock()
+	defer k.quietMu.Unlock()
+	select {
+	case <-k.quiet:
+		if !quiet {
+			k.quiet = make(chan struct{})
+		}
+	default:
+		if quiet {
+			close(k.quiet)
+		}
+	}
+}
+
+// waitQuiet waits until a deterministic kernel is quiet: it waits in
+// its idle wait with nothing to take, and the host is settled. A new
+// connection the host starts there reaches the guest at a point that
+// does not depend on the host's timing, after the guest took all that
+// the host sent before. A kernel not quiet within detHoldMax, one busy
+// or one that the host keeps busy, is not waited for further.
+func (k *Kernel) waitQuiet(ctx context.Context) error {
+	k.quietMu.Lock()
+	quiet := k.quiet
+	k.quietMu.Unlock()
+	t := time.NewTimer(detHoldMax)
+	defer t.Stop()
+	select {
+	case <-quiet:
+	case <-t.C:
+		k.fallback("new connection: the guest was not quiet")
+		k.busyGuest.Store(true)
+	case <-k.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
 }
 
 func (k *Kernel) wakeIdle() {

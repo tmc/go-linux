@@ -9,13 +9,16 @@
 package vsock
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,6 +138,79 @@ type Host struct {
 	listeners  map[uint32]func(*Conn)
 	nextPort   uint32
 	closed     bool
+
+	// With lockstep (see Lockstep), changed is called when busy or
+	// waiting changes. busy is the sum over connections of their
+	// members not waiting for the guest; waiting counts the Dials in
+	// progress and the dialed connections that are open.
+	changed       func()
+	busy, waiting atomic.Int64
+}
+
+// Lockstep has the host keep the counts a guest that runs in lockstep
+// with it needs (see Settled). changed is called, from any goroutine
+// and with the host's locks held, whenever they change; it must not
+// block or call back into the host. Call Lockstep before any other
+// method.
+func (h *Host) Lockstep(changed func()) { h.changed = changed }
+
+// Settled reports, for a host in lockstep, whether every goroutine that
+// acts on a connection (see Conn.Join) waits for the guest, so that
+// nothing more comes from the host until the guest sends something or
+// a caller calls in; and whether the host waits for the guest: a Dial
+// is in progress or a connection it dialed is open.
+func (h *Host) Settled() (settled, waiting bool) {
+	return h.busy.Load() == 0, h.waiting.Load() > 0
+}
+
+// Order makes packets for the guest that a host in lockstep sent while
+// it was busy independent of how its goroutines ran. It puts them in
+// order by connection; on each connection, credit updates follow the
+// other packets and shutdowns and resets come last, and packets of a
+// kind keep the order they were sent in. Every packet of a connection
+// tells the guest the count of bytes read that the connection has now,
+// not the one it had when the packet was sent.
+func (h *Host) Order(pkts [][]byte) {
+	h.mu.Lock()
+	for _, pkt := range pkts {
+		if len(pkt) < HeaderSize {
+			continue
+		}
+		hdr := decodeHeader(pkt)
+		if c := h.conns[connKey{hostPort: hdr.srcPort, guestPort: hdr.dstPort}]; c != nil {
+			fwdCnt := c.fwdCnt.Load()
+			binary.LittleEndian.PutUint32(pkt[40:], fwdCnt)
+			c.fwdCntSent.Store(fwdCnt)
+		}
+	}
+	h.mu.Unlock()
+	rank := func(op uint16) int {
+		switch op {
+		case opCreditUpdate:
+			return 1
+		case opShutdown, opReset:
+			return 2
+		}
+		return 0
+	}
+	slices.SortStableFunc(pkts, func(a, b []byte) int {
+		if len(a) < HeaderSize || len(b) < HeaderSize {
+			return 0
+		}
+		ha, hb := decodeHeader(a), decodeHeader(b)
+		return cmp.Or(
+			cmp.Compare(ha.srcPort, hb.srcPort),
+			cmp.Compare(ha.dstPort, hb.dstPort),
+			cmp.Compare(rank(ha.op), rank(hb.op)),
+		)
+	})
+}
+
+func (h *Host) addWaiting(n int64) {
+	if h.changed != nil {
+		h.waiting.Add(n)
+		h.changed()
+	}
 }
 
 // NewHost makes a host that hands its packets for the guest to deliver.
@@ -199,11 +275,22 @@ func (h *Host) Close() {
 // Dial connects to a port the guest listens on. It waits for the
 // kernel's driver to come up, for the guest's answer, or for ctx. A
 // host that is closed, before the driver came up or after, refuses it.
+//
+// The caller is the connection's first member (see Join) until it calls
+// Leave or the connection ends.
 func (h *Host) Dial(ctx context.Context, guestPort uint32) (*Conn, error) {
 	select {
 	case <-h.readyCh:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	default:
+		// The host waits for the guest's driver to come up.
+		h.addWaiting(1)
+		select {
+		case <-h.readyCh:
+			h.addWaiting(-1)
+		case <-ctx.Done():
+			h.addWaiting(-1)
+			return nil, ctx.Err()
+		}
 	}
 	h.mu.Lock()
 	if h.closed {
@@ -213,6 +300,7 @@ func (h *Host) Dial(ctx context.Context, guestPort uint32) (*Conn, error) {
 	c := &Conn{host: h, guestCID: h.guestCID, maxPayload: h.maxPayload}
 	c.cond = sync.NewCond(&c.mu)
 	c.established = make(chan struct{})
+	c.setCounts(1, 0)
 	for {
 		c.key = connKey{hostPort: h.nextPort, guestPort: guestPort}
 		h.nextPort++
@@ -228,6 +316,14 @@ func (h *Host) Dial(ctx context.Context, guestPort uint32) (*Conn, error) {
 
 	c.mu.Lock()
 	c.send(opRequest, 0, nil)
+	if c.err == nil && !c.connected {
+		c.setCounts(c.members, c.parked+1)
+		// The host waits for the guest from here on, not before: a
+		// guest in lockstep takes the request before a timer that
+		// expired while the host waited for nothing.
+		c.dialed = true
+		h.addWaiting(1)
+	}
 	c.mu.Unlock()
 
 	select {
@@ -283,13 +379,41 @@ func (h *Host) forget(c *Conn) {
 // HandlePacket takes one packet the guest sent. It does not block and
 // does not keep pkt.
 func (h *Host) HandlePacket(pkt []byte) {
+	if c := h.handlePacket(pkt); c != nil {
+		c.mu.Lock()
+		c.wake()
+		c.mu.Unlock()
+	}
+}
+
+// HandlePackets takes packets the guest sent, in order, and only then
+// wakes what waits on their connections: a goroutine of a connection
+// sees what all of them changed, never a part of it. It does not block
+// and does not keep the packets.
+func (h *Host) HandlePackets(pkts [][]byte) {
+	var woken []*Conn
+	for _, pkt := range pkts {
+		if c := h.handlePacket(pkt); c != nil && !slices.Contains(woken, c) {
+			woken = append(woken, c)
+		}
+	}
+	for _, c := range woken {
+		c.mu.Lock()
+		c.wake()
+		c.mu.Unlock()
+	}
+}
+
+// handlePacket takes one packet the guest sent and returns the
+// connection whose waiters are to be woken for it, if any.
+func (h *Host) handlePacket(pkt []byte) *Conn {
 	if len(pkt) < HeaderSize {
-		return
+		return nil
 	}
 	hdr := decodeHeader(pkt)
 	payload := pkt[HeaderSize:]
 	if uint64(hdr.length) > uint64(len(payload)) {
-		return
+		return nil
 	}
 	payload = payload[:hdr.length]
 
@@ -310,9 +434,13 @@ func (h *Host) HandlePacket(pkt []byte) {
 		h.mu.Unlock()
 		c.mu.Lock()
 		c.send(opResponse, 0, nil)
+		c.setCounts(1, 0)
 		c.mu.Unlock()
-		go accept(c)
-		return
+		go func() {
+			accept(c)
+			c.Leave()
+		}()
+		return nil
 	}
 	h.mu.Unlock()
 
@@ -326,11 +454,13 @@ func (h *Host) HandlePacket(pkt []byte) {
 				typ: hdr.typ, op: opReset,
 			}, nil))
 		}
-		return
+		return nil
 	}
 	if c.handle(hdr, payload) {
 		h.forget(c)
+		return nil
 	}
+	return c
 }
 
 // Conn is one stream connection with the guest. Read, Write and the
@@ -351,9 +481,9 @@ type Conn struct {
 
 	// Receiving: rx holds what the guest sent and Read has not taken.
 	rx           []byte
-	fwdCnt       uint32 // bytes Read has taken
-	fwdCntSent   uint32 // fwdCnt as the guest last saw it
-	peerSendDone bool   // the guest sends no more
+	fwdCnt       atomic.Uint32 // bytes Read has taken
+	fwdCntSent   atomic.Uint32 // fwdCnt as the guest last saw it
+	peerSendDone bool          // the guest sends no more
 
 	// Sending: the guest's credit.
 	txCnt        uint32
@@ -366,6 +496,72 @@ type Conn struct {
 	// The times after which Read and Write give up waiting, zero for
 	// never, each with the timer that wakes the waiting at its time.
 	readDeadline, writeDeadline deadline
+
+	// For lockstep: members are the goroutines that act on the
+	// connection (see Join), parked those waiting in Read, Write or
+	// Dial that nothing has woken yet. dialed says the host dialed the
+	// connection; it counts in the host's waiting until it ends.
+	members, parked int
+	dialed          bool
+}
+
+// Join counts the calling goroutine, or one it is about to start, as a
+// member of the connection: a goroutine that the guest's packets wake
+// and that may send to the guest in turn. A guest in lockstep with the
+// host takes no packet and fires no timer while a member neither waits
+// in Read, Write or Dial nor has left. Leave ends the membership; the
+// end of the connection ends them all.
+func (c *Conn) Join() {
+	c.mu.Lock()
+	if c.err == nil && !c.closed {
+		c.setCounts(c.members+1, c.parked)
+	}
+	c.mu.Unlock()
+}
+
+// Leave ends a membership that Join, Dial or the accepting of the
+// connection began.
+func (c *Conn) Leave() {
+	c.mu.Lock()
+	if c.members > 0 {
+		c.setCounts(c.members-1, c.parked)
+	}
+	c.mu.Unlock()
+}
+
+// setCounts changes members and parked and the host's sum of busy
+// members. c.mu is held.
+func (c *Conn) setCounts(members, parked int) {
+	before := max(0, c.members-c.parked)
+	c.members, c.parked = members, parked
+	if d := max(0, members-parked) - before; d != 0 && c.host.changed != nil {
+		c.host.busy.Add(int64(d))
+		c.host.changed()
+	}
+}
+
+// wait waits, c.mu held, for something to change: a packet of the
+// guest, a deadline, a call of another goroutine.
+func (c *Conn) wait() {
+	c.setCounts(c.members, c.parked+1)
+	c.cond.Wait()
+}
+
+// wake wakes every goroutine that waits on the connection. c.mu is
+// held.
+func (c *Conn) wake() {
+	c.setCounts(c.members, 0)
+	c.cond.Broadcast()
+}
+
+// end ends the memberships of a connection that is over or that the
+// host closed, and its count in the host's waiting. c.mu is held.
+func (c *Conn) end() {
+	c.setCounts(0, 0)
+	if c.dialed {
+		c.dialed = false
+		c.host.addWaiting(-1)
+	}
 }
 
 // deadline is a time after which an operation of a connection gives up
@@ -389,11 +585,11 @@ func (d *deadline) set(c *Conn, at time.Time) {
 	if !at.IsZero() {
 		d.timer = time.AfterFunc(time.Until(at), func() {
 			c.mu.Lock()
-			c.cond.Broadcast()
+			c.wake()
 			c.mu.Unlock()
 		})
 	}
-	c.cond.Broadcast()
+	c.wake()
 }
 
 // SetReadDeadline sets the time after which a Read that waits for the
@@ -425,12 +621,16 @@ func (c *Conn) SetDeadline(t time.Time) error {
 
 // send queues one packet of the connection for the guest. c.mu is held.
 func (c *Conn) send(op uint16, flags uint32, payload []byte) {
-	c.fwdCntSent = c.fwdCnt
+	fwdCnt := c.fwdCnt.Load()
+	if c.host.changed == nil {
+		// A host in lockstep tells the guest at admission (see Order).
+		c.fwdCntSent.Store(fwdCnt)
+	}
 	c.host.deliver(encodePacket(header{
 		srcCID: HostCID, dstCID: c.guestCID,
 		srcPort: c.key.hostPort, dstPort: c.key.guestPort,
 		typ: typeStream, op: op, flags: flags,
-		bufAlloc: receiveWindow, fwdCnt: c.fwdCnt,
+		bufAlloc: receiveWindow, fwdCnt: fwdCnt,
 	}, payload))
 }
 
@@ -444,11 +644,13 @@ func (c *Conn) fail(err error) {
 		c.connected = true
 		close(c.established)
 	}
-	c.cond.Broadcast()
+	c.wake()
+	c.end()
 }
 
 // handle takes one packet of the connection and reports whether the
-// connection is over and can be forgotten.
+// connection is over and can be forgotten. One that is not over has its
+// waiters woken by the caller.
 func (c *Conn) handle(hdr header, payload []byte) (over bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -495,7 +697,6 @@ func (c *Conn) handle(hdr header, payload []byte) (over bool) {
 		c.send(opCreditUpdate, 0, nil)
 	case opCreditUpdate:
 	}
-	c.cond.Broadcast()
 	return false
 }
 
@@ -518,18 +719,19 @@ func (c *Conn) Read(p []byte) (int, error) {
 		case c.readDeadline.passed():
 			return 0, os.ErrDeadlineExceeded
 		}
-		c.cond.Wait()
+		c.wait()
 	}
 	n := copy(p, c.rx)
 	c.rx = c.rx[n:]
 	if len(c.rx) == 0 {
 		c.rx = nil
 	}
-	c.fwdCnt += uint32(n)
+	fwdCnt := c.fwdCnt.Add(uint32(n))
 	// Tell the guest about the room once a quarter of the window was
 	// taken since it last heard, so a stream costs few updates.
-	if c.err == nil && c.fwdCnt-c.fwdCntSent >= receiveWindow/4 {
+	if c.err == nil && fwdCnt-c.fwdCntSent.Load() >= receiveWindow/4 {
 		c.send(opCreditUpdate, 0, nil)
+		c.fwdCntSent.Store(fwdCnt)
 	}
 	return n, nil
 }
@@ -573,10 +775,10 @@ func (c *Conn) waitForCredit() {
 	c.send(opCreditRequest, 0, nil)
 	retry := time.AfterFunc(creditRetry, func() {
 		c.mu.Lock()
-		c.cond.Broadcast()
+		c.wake()
 		c.mu.Unlock()
 	})
-	c.cond.Wait()
+	c.wait()
 	retry.Stop()
 }
 
@@ -592,7 +794,7 @@ func (c *Conn) CloseWrite() error {
 	if c.err == nil {
 		c.send(opShutdown, shutdownSend, nil)
 	}
-	c.cond.Broadcast()
+	c.wake()
 	return nil
 }
 
@@ -610,7 +812,8 @@ func (c *Conn) Close() error {
 	if alive {
 		c.send(opShutdown, shutdownReceive|shutdownSend, nil)
 	}
-	c.cond.Broadcast()
+	c.wake()
+	c.end()
 	c.mu.Unlock()
 	if !alive {
 		c.host.forget(c)

@@ -110,6 +110,7 @@ func (k *Kernel) Snapshot(ctx context.Context) (*Snapshot, error) {
 		return nil, ctx.Err()
 	}
 	k.raiseIRQs(1<<irqSnapshot | 1<<irqDropCaches)
+	defer k.Expect()()
 	select {
 	case out := <-req.done:
 		return out.snapshot, out.err

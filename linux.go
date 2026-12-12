@@ -80,6 +80,20 @@ type SystemConfig struct {
 	// a ChaCha8 PRNG seeded from Seed and advances the guest's monotonic
 	// clock deterministically. On Restore, the restored guest reseeds
 	// its PRNG from Seed instead of crypto/rand.
+	//
+	// The guest and the host's side of its sessions, programs and mounts
+	// also run in lockstep, so that when the host's goroutines run does
+	// not change what the guest does: the host takes what the guest sent
+	// when the guest idles; the guest takes what the host sent, all of
+	// it and in a fixed order, only once the host has reacted and waits
+	// for the guest again; a new session starts only at such a point;
+	// and the guest's timers expire only while the host waits for the
+	// guest (a command runs, a Snapshot is taken), so its clock stands
+	// still between commands. A side that stays busy for a second is no
+	// longer waited for, so that a guest that never idles can still be
+	// signaled and a host that waits for something else (a Stdin that
+	// is not written) cannot stop the guest; those cases depend on
+	// timing, as do commands run at the same time and network frames.
 	Deterministic bool
 	// Seed seeds the ChaCha8 PRNG when Deterministic is true and Rand is
 	// nil. It has no effect when Deterministic is false or Rand is
@@ -95,6 +109,12 @@ type SystemConfig struct {
 	// epoch plus the guest's monotonic clock; otherwise it reads
 	// time.Now.
 	Clock func() time.Time
+	// OnFallback, if non-nil, is called with a short description each
+	// time a Deterministic machine stops waiting for lockstep after a
+	// second (see Deterministic) and goes on in a way that depends on
+	// the host's timing. A run in which it is never called kept to
+	// lockstep. It is called from any goroutine and must not block.
+	OnFallback func(what string)
 }
 
 // CPUConfig is how the guest's emulated processor runs.
@@ -342,6 +362,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 		Seed:               config.System.Seed,
 		Rand:               config.System.Rand,
 		Clock:              config.System.Clock,
+		OnFallback:         config.System.OnFallback,
 	}
 	if cfg.MemoryBytes == 0 && snapshot == nil {
 		cfg.MemoryBytes = DefaultMemoryBytes
@@ -518,14 +539,19 @@ func (vm *Machine) dialSession(ctx context.Context) (*vsock.Conn, error) {
 		case !errors.Is(err, vsock.ErrRefused):
 			return nil, err
 		}
-		// Refused: the guest has not started its service yet.
+		// Refused: the guest has not started its service yet, and
+		// is to run on until it has.
+		done := vm.kernel.Expect()
 		select {
 		case <-ctx.Done():
+			done()
 			return nil, ctx.Err()
 		case <-vm.kernel.Done():
+			done()
 			return nil, vm.stopped()
 		case <-time.After(retry):
 		}
+		done()
 	}
 }
 

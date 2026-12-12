@@ -192,9 +192,17 @@ func Start(conn Conn, cmd Command) (*Process, error) {
 		return nil, errors.Join(&ProtocolError{Message: "the guest's session service cannot run programs on pipes as a given user"}, conn.Close())
 	}
 	p.PID = binary.LittleEndian.Uint32(payload[6:])
+	if m, ok := conn.(joiner); ok {
+		m.Join()
+	}
 	go p.receive()
 	return p, nil
 }
+
+// joiner is a Conn that counts the goroutines acting on it, for a
+// guest that runs in lockstep with the host (see vsock.Conn.Join). The
+// frame reader is one until the connection ends.
+type joiner interface{ Join() }
 
 func (p *Process) writeFrame(typ byte, payload []byte) error {
 	if len(payload) > maxFramePayload {
