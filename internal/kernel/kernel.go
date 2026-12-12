@@ -52,6 +52,9 @@ type Config struct {
 	// StepLimit, if non-zero, caps the number of WebAssembly steps the
 	// kernel may execute before stopping with ErrStepLimit.
 	StepLimit uint64
+	// Syscalls, if non-nil, sees every system call of the guest's
+	// tasks, and may fail or replace any of them.
+	Syscalls SyscallHook
 }
 
 // ExitKind says how a kernel run ended.
@@ -92,6 +95,7 @@ type Kernel struct {
 	wasi  *wasi
 	tasks *tasks
 	jit   *jitHost
+	sys   *syscalls
 	vsock *vsockDevice
 	net   *netDevice
 
@@ -183,6 +187,11 @@ func New(cfg Config) (*Kernel, error) {
 	}
 	if cfg.StepLimit > 0 {
 		mod.SetStepLimit(cfg.StepLimit)
+	}
+	if cfg.Syscalls != nil {
+		if k.sys, err = installSyscallHook(mod, cfg.Syscalls); err != nil {
+			return nil, err
+		}
 	}
 	k.mod = mod
 	return k, nil
