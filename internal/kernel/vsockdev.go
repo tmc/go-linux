@@ -16,8 +16,9 @@ type vsockDevice struct {
 
 	mu sync.Mutex
 	// toGuest are the packets the kernel has not taken yet, oldest
-	// first.
-	toGuest [][]byte
+	// first starting at toGuestHead.
+	toGuest     [][]byte
+	toGuestHead int
 }
 
 func newVsockDevice(k *Kernel) *vsockDevice {
@@ -66,9 +67,7 @@ func (d *devices) Wasm_driver_vsock_send(m *base.Module, hdr, data int64, length
 	if !ok {
 		return eio
 	}
-	pkt := make([]byte, 0, len(head)+len(payload))
-	pkt = append(append(pkt, head...), payload...)
-	d.k.vsock.host.HandlePacket(pkt)
+	d.k.vsock.host.HandlePacketParts(head, payload)
 	return 0
 }
 
@@ -78,10 +77,10 @@ func (d *devices) Wasm_driver_vsock_rx_len(*base.Module) int32 {
 	v := d.k.vsock
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if len(v.toGuest) == 0 {
+	if v.toGuestHead == len(v.toGuest) {
 		return 0
 	}
-	return int32(len(v.toGuest[0]))
+	return int32(len(v.toGuest[v.toGuestHead]))
 }
 
 // Wasm_driver_vsock_recv hands the next packet to the guest: at most
@@ -90,13 +89,21 @@ func (d *devices) Wasm_driver_vsock_rx_len(*base.Module) int32 {
 func (d *devices) Wasm_driver_vsock_recv(m *base.Module, buf int64, max int32) int32 {
 	v := d.k.vsock
 	v.mu.Lock()
-	if len(v.toGuest) == 0 {
+	if v.toGuestHead == len(v.toGuest) {
 		v.mu.Unlock()
 		return 0
 	}
-	pkt := v.toGuest[0]
-	v.toGuest[0] = nil
-	v.toGuest = v.toGuest[1:]
+	pkt := v.toGuest[v.toGuestHead]
+	v.toGuest[v.toGuestHead] = nil
+	v.toGuestHead++
+	if v.toGuestHead == len(v.toGuest) {
+		if cap(v.toGuest) > 64 {
+			v.toGuest = nil
+		} else {
+			v.toGuest = v.toGuest[:0]
+		}
+		v.toGuestHead = 0
+	}
 	v.mu.Unlock()
 	n := min(len(pkt), int(uint32(max)))
 	dst, ok := guestBytes(m.Memory, uint64(buf), uint64(n))

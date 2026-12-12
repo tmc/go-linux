@@ -42,6 +42,11 @@ const (
 	// receiveWindow is how many bytes of a connection the host buffers
 	// for its reader: the credit the guest is given.
 	receiveWindow = 256 << 10
+	// rxRingMinShift and rxRingMaxShift bound the power-of-two ring
+	// buffer pool sizes for Conn.rx (4 KiB .. receiveWindow).
+	rxRingMinShift = 12
+	rxRingMaxShift = 18
+	rxRingMin      = 1 << rxRingMinShift
 	// defaultMaxPayload bounds a packet's payload until the kernel has
 	// said how large a packet it takes.
 	defaultMaxPayload = 4096
@@ -286,8 +291,17 @@ func (h *Host) HandlePacket(pkt []byte) {
 	if len(pkt) < HeaderSize {
 		return
 	}
-	hdr := decodeHeader(pkt)
-	payload := pkt[HeaderSize:]
+	h.HandlePacketParts(pkt[:HeaderSize], pkt[HeaderSize:])
+}
+
+// HandlePacketParts takes a packet's 44-byte header and payload slices
+// separately, avoiding an intermediate copy when the caller holds them
+// in disjoint buffers. It does not block and does not keep head or payload.
+func (h *Host) HandlePacketParts(head, payload []byte) {
+	if len(head) < HeaderSize {
+		return
+	}
+	hdr := decodeHeader(head)
 	if uint64(hdr.length) > uint64(len(payload)) {
 		return
 	}
@@ -349,8 +363,13 @@ type Conn struct {
 	connected   bool
 	err         error // why the connection ended; nil while it lives
 
-	// Receiving: rx holds what the guest sent and Read has not taken.
+	// Receiving: rx holds what the guest sent and Read has not taken,
+	// stored as a ring buffer grown lazily up to receiveWindow and
+	// released back to rxRingPools when drained.
+	rxBP         *[]byte
 	rx           []byte
+	rxHead       int
+	rxLen        int
 	fwdCnt       uint32 // bytes Read has taken
 	fwdCntSent   uint32 // fwdCnt as the guest last saw it
 	peerSendDone bool   // the guest sends no more
@@ -362,6 +381,7 @@ type Conn struct {
 	peerRecvDone bool // the guest receives no more
 	sendDone     bool // CloseWrite was called
 	closed       bool // Close was called
+	closeTimer   *time.Timer
 
 	// The times after which Read and Write give up waiting, zero for
 	// never, each with the timer that wakes the waiting at its time.
@@ -440,11 +460,107 @@ func (c *Conn) fail(err error) {
 	if c.err == nil {
 		c.err = err
 	}
+	if c.closeTimer != nil {
+		c.closeTimer.Stop()
+		c.closeTimer = nil
+	}
 	if !c.connected {
 		c.connected = true
 		close(c.established)
 	}
 	c.cond.Broadcast()
+}
+
+var rxRingPools [rxRingMaxShift - rxRingMinShift + 1]sync.Pool
+
+func init() {
+	for i := range rxRingPools {
+		size := 1 << (rxRingMinShift + i)
+		rxRingPools[i] = sync.Pool{
+			New: func() any {
+				b := make([]byte, size)
+				return &b
+			},
+		}
+	}
+}
+
+func rxPoolIndex(size int) int {
+	idx := 0
+	for s := rxRingMin; s < size; s <<= 1 {
+		idx++
+	}
+	return idx
+}
+
+// rxPush appends payload to the connection's ring buffer, growing it
+// lazily up to receiveWindow. Caller has checked c.rxLen+len(payload) <= receiveWindow.
+func (c *Conn) rxPush(payload []byte) {
+	if len(payload) == 0 {
+		return
+	}
+	need := c.rxLen + len(payload)
+	if need > len(c.rx) {
+		newCap := max(len(c.rx)*2, rxRingMin)
+		for newCap < need {
+			newCap *= 2
+		}
+		if newCap > receiveWindow {
+			newCap = receiveWindow
+		}
+		nbp := rxRingPools[rxPoolIndex(newCap)].Get().(*[]byte)
+		nbuf := *nbp
+		if c.rxLen > 0 {
+			first := min(c.rxLen, len(c.rx)-c.rxHead)
+			copy(nbuf, c.rx[c.rxHead:c.rxHead+first])
+			if first < c.rxLen {
+				copy(nbuf[first:], c.rx[:c.rxLen-first])
+			}
+		}
+		if c.rxBP != nil {
+			rxRingPools[rxPoolIndex(len(c.rx))].Put(c.rxBP)
+		}
+		c.rxBP = nbp
+		c.rx = nbuf
+		c.rxHead = 0
+	}
+	tail := (c.rxHead + c.rxLen) % len(c.rx)
+	first := min(len(payload), len(c.rx)-tail)
+	copy(c.rx[tail:], payload[:first])
+	if first < len(payload) {
+		copy(c.rx, payload[first:])
+	}
+	c.rxLen += len(payload)
+}
+
+// rxPop copies up to len(p) bytes out of the ring buffer and releases
+// the backing slice back to rxRingPools once the ring drains.
+func (c *Conn) rxPop(p []byte) int {
+	n := min(len(p), c.rxLen)
+	if n == 0 {
+		return 0
+	}
+	first := min(n, len(c.rx)-c.rxHead)
+	copy(p, c.rx[c.rxHead:c.rxHead+first])
+	if first < n {
+		copy(p[first:], c.rx[:n-first])
+	}
+	c.rxHead = (c.rxHead + n) % len(c.rx)
+	c.rxLen -= n
+	if c.rxLen == 0 {
+		c.rxRelease()
+	}
+	return n
+}
+
+func (c *Conn) rxRelease() {
+	if c.rxBP != nil {
+		rxRingPools[rxPoolIndex(len(c.rx))].Put(c.rxBP)
+		c.rxBP = nil
+	}
+	c.rx = nil
+	c.rxHead = 0
+	c.rxLen = 0
 }
 
 // handle takes one packet of the connection and reports whether the
@@ -471,12 +587,12 @@ func (c *Conn) handle(hdr header, payload []byte) (over bool) {
 	case opReadWrite:
 		// The guest keeps to the credit it was given; data beyond the
 		// window is a protocol error and ends the connection.
-		if len(c.rx)+len(payload) > receiveWindow {
+		if c.rxLen+len(payload) > receiveWindow {
 			c.send(opReset, 0, nil)
 			c.fail(ErrReset)
 			return true
 		}
-		c.rx = append(c.rx, payload...)
+		c.rxPush(payload)
 	case opShutdown:
 		if hdr.flags&shutdownSend != 0 {
 			c.peerSendDone = true
@@ -507,7 +623,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for len(c.rx) == 0 {
+	for c.rxLen == 0 {
 		switch {
 		case c.closed:
 			return 0, ErrClosed
@@ -520,11 +636,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 		}
 		c.cond.Wait()
 	}
-	n := copy(p, c.rx)
-	c.rx = c.rx[n:]
-	if len(c.rx) == 0 {
-		c.rx = nil
-	}
+	n := c.rxPop(p)
 	c.fwdCnt += uint32(n)
 	// Tell the guest about the room once a quarter of the window was
 	// taken since it last heard, so a stream costs few updates.
@@ -609,22 +721,21 @@ func (c *Conn) Close() error {
 	alive := c.err == nil
 	if alive {
 		c.send(opShutdown, shutdownReceive|shutdownSend, nil)
+		c.closeTimer = time.AfterFunc(closeTimeout, func() {
+			c.mu.Lock()
+			if c.err == nil {
+				c.send(opReset, 0, nil)
+				c.fail(ErrClosed)
+			}
+			c.mu.Unlock()
+			c.host.forget(c)
+		})
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	if !alive {
 		c.host.forget(c)
-		return nil
 	}
-	time.AfterFunc(closeTimeout, func() {
-		c.mu.Lock()
-		if c.err == nil {
-			c.send(opReset, 0, nil)
-			c.fail(ErrClosed)
-		}
-		c.mu.Unlock()
-		c.host.forget(c)
-	})
 	return nil
 }
 

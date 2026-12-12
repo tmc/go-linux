@@ -200,11 +200,14 @@ func (p *Process) writeFrame(typ byte, payload []byte) error {
 	if len(payload) > maxFramePayload {
 		return fmt.Errorf("%w: a payload of %d bytes", ErrTooLong, len(payload))
 	}
-	frame := make([]byte, frameHeaderSize, frameHeaderSize+len(payload))
+	need := frameHeaderSize + len(payload)
+	bp := getBuf(need)
+	defer putBuf(bp)
+	frame := (*bp)[:need]
 	frame[0] = typ
 	frame[1] = flagCritical
 	binary.LittleEndian.PutUint16(frame[2:], uint16(len(payload)))
-	frame = append(frame, payload...)
+	copy(frame[frameHeaderSize:], payload)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	_, err := p.conn.Write(frame)
@@ -228,6 +231,33 @@ func readFrame(r io.Reader) (typ byte, payload []byte, err error) {
 	return head[0], payload, nil
 }
 
+// readFramePooled reads one frame using a pooled payload buffer acquired
+// only after the header arrives, so a blocked reader retains no payload
+// memory while the session is idle. Callers must pass bp to putBuf when
+// err is nil.
+func readFramePooled(r io.Reader) (typ byte, payload []byte, bp *[]byte, err error) {
+	var head [frameHeaderSize]byte
+	if _, err := io.ReadFull(r, head[:]); err != nil {
+		return 0, nil, nil, err
+	}
+	n := int(binary.LittleEndian.Uint16(head[2:]))
+	if n > 0 {
+		bp = getBuf(n)
+		payload = (*bp)[:n]
+		if _, err := io.ReadFull(r, payload); err != nil {
+			putBuf(bp)
+			return 0, nil, nil, err
+		}
+	}
+	// A frame of an unknown type is skipped by the caller, unless the
+	// guest marked it critical.
+	if head[1]&flagCritical != 0 && !knownFromGuest(head[0]) {
+		putBuf(bp)
+		return 0, nil, nil, &ProtocolError{Message: fmt.Sprintf("the guest sent a critical frame of unknown type %d", head[0])}
+	}
+	return head[0], payload, bp, nil
+}
+
 func knownFromGuest(typ byte) bool {
 	switch typ {
 	case frameOpened, frameData, frameExit, frameError, frameStderr:
@@ -249,7 +279,7 @@ func (p *Process) receive() {
 
 func (p *Process) receiveFrames() error {
 	for {
-		typ, payload, err := readFrame(p.conn)
+		typ, payload, bp, err := readFramePooled(p.conn)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return &ProtocolError{Message: "the connection ended before the program's exit status"}
@@ -263,13 +293,18 @@ func (p *Process) receiveFrames() error {
 			p.stderr.write(payload)
 		case frameExit:
 			if len(payload) < 2 {
+				putBuf(bp)
 				return &ProtocolError{Message: "the guest's EXIT frame is short"}
 			}
 			p.status = ExitStatus{Signaled: payload[0] == exitedBySignal, Code: int(payload[1])}
+			putBuf(bp)
 			return nil
 		case frameError:
-			return &ProtocolError{Message: string(payload)}
+			msg := string(payload)
+			putBuf(bp)
+			return &ProtocolError{Message: msg}
 		}
+		putBuf(bp)
 	}
 }
 
@@ -334,7 +369,50 @@ func (p *Process) Close() error {
 }
 
 // pipeCapacity bounds what a pipe holds for a reader that is behind.
-const pipeCapacity = 256 << 10
+const (
+	pipeCapacity    = 256 << 10
+	bufPoolMinShift = 12 // 4 KiB
+	bufPoolMaxShift = 18 // 256 KiB (== pipeCapacity)
+	bufPoolMin      = 1 << bufPoolMinShift
+	bufPoolMax      = 1 << bufPoolMaxShift
+)
+
+var bufPools [bufPoolMaxShift - bufPoolMinShift + 1]sync.Pool
+
+func init() {
+	for i := range bufPools {
+		size := 1 << (bufPoolMinShift + i)
+		bufPools[i] = sync.Pool{
+			New: func() any {
+				b := make([]byte, size)
+				return &b
+			},
+		}
+	}
+}
+
+func bufPoolIndex(size int) int {
+	idx := 0
+	for s := bufPoolMin; s < size; s <<= 1 {
+		idx++
+	}
+	return idx
+}
+
+func getBuf(minSize int) *[]byte {
+	return bufPools[bufPoolIndex(minSize)].Get().(*[]byte)
+}
+
+func putBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	size := len(*bp)
+	if size < bufPoolMin || size > bufPoolMax || size&(size-1) != 0 {
+		return
+	}
+	bufPools[bufPoolIndex(size)].Put(bp)
+}
 
 // pipe carries one output stream from the frame reader to its reader.
 // It holds at most pipeCapacity bytes: a full pipe stalls the frame
@@ -344,7 +422,10 @@ const pipeCapacity = 256 << 10
 type pipe struct {
 	mu   sync.Mutex
 	cond *sync.Cond
+	bp   *[]byte
 	buf  []byte
+	head int
+	n    int
 	done bool
 	err  error
 }
@@ -358,13 +439,42 @@ func newPipe() *pipe {
 func (p *pipe) write(data []byte) {
 	p.mu.Lock()
 	for len(data) > 0 && !p.done {
-		room := pipeCapacity - len(p.buf)
+		room := pipeCapacity - p.n
 		if room <= 0 {
 			p.cond.Wait()
 			continue
 		}
 		n := min(room, len(data))
-		p.buf = append(p.buf, data[:n]...)
+		need := p.n + n
+		if need > len(p.buf) {
+			newCap := max(len(p.buf)*2, bufPoolMin)
+			for newCap < need {
+				newCap *= 2
+			}
+			if newCap > pipeCapacity {
+				newCap = pipeCapacity
+			}
+			nbp := getBuf(newCap)
+			nbuf := *nbp
+			if p.n > 0 {
+				first := min(p.n, len(p.buf)-p.head)
+				copy(nbuf, p.buf[p.head:p.head+first])
+				if first < p.n {
+					copy(nbuf[first:], p.buf[:p.n-first])
+				}
+			}
+			putBuf(p.bp)
+			p.bp = nbp
+			p.buf = nbuf
+			p.head = 0
+		}
+		tail := (p.head + p.n) % len(p.buf)
+		first := min(n, len(p.buf)-tail)
+		copy(p.buf[tail:], data[:first])
+		if first < n {
+			copy(p.buf, data[first:n])
+		}
+		p.n += n
 		data = data[n:]
 		p.cond.Broadcast()
 	}
@@ -384,7 +494,7 @@ func (p *pipe) close(err error) {
 func (p *pipe) Read(out []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for len(p.buf) == 0 {
+	for p.n == 0 {
 		if p.done {
 			if p.err != nil {
 				return 0, p.err
@@ -393,10 +503,19 @@ func (p *pipe) Read(out []byte) (int, error) {
 		}
 		p.cond.Wait()
 	}
-	n := copy(out, p.buf)
-	p.buf = p.buf[n:]
-	if len(p.buf) == 0 {
+	n := min(len(out), p.n)
+	first := min(n, len(p.buf)-p.head)
+	copy(out, p.buf[p.head:p.head+first])
+	if first < n {
+		copy(out[first:], p.buf[:n-first])
+	}
+	p.head = (p.head + n) % len(p.buf)
+	p.n -= n
+	if p.n == 0 {
+		putBuf(p.bp)
+		p.bp = nil
 		p.buf = nil
+		p.head = 0
 	}
 	p.cond.Broadcast()
 	return n, nil
