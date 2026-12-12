@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -19,19 +20,30 @@ import (
 // root is root when that is set.
 type faultyFS struct {
 	p9.FS
-	stat   map[string]error
-	statfs error
-	root   *p9.Attr
+	stat     map[string]error
+	statfs   error
+	root     *p9.Attr
+	symlinks map[string]string
 }
 
 func (f faultyFS) Stat(path string) (p9.Attr, error) {
 	if err := f.stat[path]; err != nil {
 		return p9.Attr{}, err
 	}
+	if _, ok := f.symlinks[path]; ok {
+		return p9.Attr{Type: p9.TypeSymlink, Mode: 0o777}, nil
+	}
 	if path == "/" && f.root != nil {
 		return *f.root, nil
 	}
 	return f.FS.Stat(path)
+}
+
+func (f faultyFS) Readlink(path string) (string, error) {
+	if target, ok := f.symlinks[path]; ok {
+		return target, nil
+	}
+	return f.FS.Readlink(path)
 }
 
 func (f faultyFS) StatFS() (p9.StatFS, error) {
@@ -142,6 +154,76 @@ func TestMessageSizeBoundsReads(t *testing.T) {
 	// The header and the count take 11 bytes of the 4096.
 	if got := c.read(1, 0, 10000); len(got) != 4096-11 {
 		t.Errorf("read %d bytes", len(got))
+	}
+}
+
+// Treadlink and Tgetlock never emit a reply larger than the session's
+// negotiated msize.
+func TestMessageSizeBoundsReplies(t *testing.T) {
+	const msize = 4096
+	fitTarget := strings.Repeat("a", msize-7-2)
+	overTarget := strings.Repeat("b", msize-7-2+1)
+	fsys := faultyFS{
+		FS: hostfs.FromIOFS(fstest.MapFS{}),
+		symlinks: map[string]string{
+			"/fit":  fitTarget,
+			"/over": overTarget,
+		},
+	}
+	server := p9.NewServer()
+	export := server.Add(fsys, false)
+	c := connect(t, server)
+	c.ok(tVersion, uint32(msize), "9P2000.L")
+	c.ok(tAttach, uint32(0), ^uint32(0), "user", export.Name(), uint32(0))
+
+	c.walk(0, 1, "fit")
+	if got := fieldsOf(t, c.ok(tReadlink, uint32(1))).str(); got != fitTarget {
+		t.Errorf("readlink fit: got len %d, want %d", len(got), len(fitTarget))
+	}
+	c.walk(0, 2, "over")
+	c.fails(p9.ENAMETOOLONG, tReadlink, uint32(2))
+
+	// Rgetlock is header (7) + type (1) + start (8) + length (8) + proc (4) + strlen (2) + client.
+	fitClient := strings.Repeat("c", msize-30)
+	overClient := strings.Repeat("d", msize-30+1)
+	f := fieldsOf(t, c.ok(tGetlock, uint32(0), uint8(1), uint64(0), uint64(1), uint32(7), fitClient))
+	f.u8()
+	f.u64()
+	f.u64()
+	f.u32()
+	if got := f.str(); got != fitClient {
+		t.Errorf("getlock fit: got len %d, want %d", len(got), len(fitClient))
+	}
+	c.fails(p9.EOVERFLOW, tGetlock, uint32(0), uint8(1), uint64(0), uint64(1), uint32(7), overClient)
+}
+
+// Truncated Tclunk, Tremove (including on a read-only export) and Twalk
+// fail with EPROTO without removing or rebinding fid 0.
+func TestTruncatedRequestsPreserveFids(t *testing.T) {
+	server, export, root := serveDir(t, false)
+	mkdirs(t, root, "sub")
+	c := connect(t, server)
+	c.attach(export)
+	rootQid := c.getattr(0).qid
+	c.walk(0, 1, "sub")
+
+	c.fails(p9.EPROTO, tClunk)
+	c.fails(p9.EPROTO, tClunk, uint16(0))
+	c.fails(p9.EPROTO, tRemove)
+	c.fails(p9.EPROTO, tWalk, uint32(1))
+
+	if got := c.getattr(0).qid; got != rootQid {
+		t.Fatalf("fid 0 qid changed from %+v to %+v after truncated requests", rootQid, got)
+	}
+	c.walk(0, 2, "sub")
+
+	roServer, roExport, _ := serveDir(t, true)
+	ro := connect(t, roServer)
+	ro.attach(roExport)
+	roRootQid := ro.getattr(0).qid
+	ro.fails(p9.EPROTO, tRemove)
+	if got := ro.getattr(0).qid; got != roRootQid {
+		t.Fatalf("read-only fid 0 qid changed from %+v to %+v after truncated Tremove", roRootQid, got)
 	}
 }
 

@@ -206,6 +206,9 @@ func (s *Server) Serve(conn Conn) {
 		if err == nil {
 			err = r.err
 		}
+		if err == nil && len(reply.buf) > int(c.msize) {
+			err = EOVERFLOW
+		}
 		if err != nil {
 			reply.reset()
 			reply.u32(uint32(errnoOf(err)))
@@ -575,6 +578,9 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 		case typ == msgTremove:
 			// The fid goes away as Tremove's does, and nothing is removed.
 			n := r.u32()
+			if r.err != nil {
+				return r.err
+			}
 			if f := c.fids[n]; f != nil {
 				c.closeFile(f) //nolint:errcheck // the reply is EROFS whatever the close gives
 				delete(c.fids, n)
@@ -585,8 +591,11 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 
 	switch typ {
 	case msgTwalk:
-		f, err := c.fid(r.u32())
-		newfid, count := r.u32(), int(r.u16())
+		n, newfid, count := r.u32(), r.u32(), int(r.u16())
+		if r.err != nil {
+			return r.err
+		}
+		f, err := c.fid(n)
 		if err != nil {
 			return err
 		}
@@ -618,6 +627,9 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 
 	case msgTclunk, msgTremove:
 		n := r.u32()
+		if r.err != nil {
+			return r.err
+		}
 		f, err := c.fid(n)
 		if err != nil {
 			return err
@@ -839,7 +851,8 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 		case from == "/":
 			return EBUSY
 		case from == to:
-			return nil
+			_, err := fsys.Stat(from)
+			return err
 		case under(to, from):
 			return EINVAL
 		}
@@ -862,6 +875,9 @@ func (c *session) handle(typ uint8, r *reader, w *writer) error {
 		target, err := fsys.Readlink(f.path)
 		if err != nil {
 			return err
+		}
+		if len(target) > 0xffff || headerSize+2+len(target) > int(c.msize) {
+			return ENAMETOOLONG
 		}
 		w.str(target)
 		return nil

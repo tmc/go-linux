@@ -223,6 +223,11 @@ func TestRenames(t *testing.T) {
 	}
 
 	c.ok(tRenameat, uint32(0), "moved", uint32(0), "moved")
+	c.fails(p9.ENOENT, tRenameat, uint32(0), "missing", uint32(0), "missing")
+	writeFile(t, root, "gone", "z")
+	c.walk(0, 4, "gone")
+	c.ok(tUnlinkat, uint32(0), "gone", uint32(0))
+	c.fails(p9.ENOENT, tRename, uint32(4), uint32(0), "gone")
 	c.fails(p9.EINVAL, tRenameat, uint32(0), "moved", uint32(2), "inner")
 	c.fails(p9.EBUSY, tRename, uint32(0), uint32(0), "x")
 	c.fails(p9.ENOENT, tRenameat, uint32(0), "missing", uint32(0), "x")
