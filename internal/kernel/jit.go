@@ -30,6 +30,13 @@ const jitSlots = 1024
 // jitFunc is the type of a compiled function in the kernel's table.
 type jitFunc = func(*base.Module, int64, int64, int64, int64) int64
 
+// BlockHook receives the 64-bit identifier of each JIT-compiled guest
+// block before it executes. Implementations should use pointer receivers
+// so configurations containing a BlockHook remain comparable.
+type BlockHook interface {
+	Block(id uint64)
+}
+
 // JITStats counts what the JIT host did.
 type JITStats struct {
 	// Enabled: Config.JIT is set and native code runs here.
@@ -44,6 +51,8 @@ type JITStats struct {
 	// WasmBytes and CodeBytes are the sizes of the compiled modules and
 	// of their machine code.
 	WasmBytes, CodeBytes int
+	// CacheHits and CacheMisses count lookups against Config.JITCache.
+	CacheHits, CacheMisses int
 	// CompileTime is the time spent compiling and loading.
 	CompileTime time.Duration
 }
@@ -65,8 +74,22 @@ type jitHost struct {
 }
 
 type jitSlot struct {
-	stub any
-	code *jit.Code
+	stub   any
+	code   *jit.Code
+	cached *jit.CachedCode
+}
+
+func (s *jitSlot) release() {
+	if s.cached != nil {
+		s.cached.Release()
+		s.cached = nil
+		s.code = nil
+		return
+	}
+	if s.code != nil {
+		s.code.Free()
+		s.code = nil
+	}
 }
 
 func newJITHost(k *Kernel) *jitHost {
@@ -115,20 +138,47 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 	}
 	// A copy: what is compiled is what was validated.
 	module := append([]byte(nil), mem[ptr:ptr+n]...)
-	f, err := jit.Parse(module, uint64(len(mem)))
-	if err != nil {
-		h.stats.Refused++
-		return -1
-	}
-	p, err := jit.Compile(f, uint64(len(mem)))
-	if err != nil {
-		h.stats.Refused++
-		return -1
-	}
-	code, err := jit.Load(p)
-	if err != nil {
-		h.stats.Refused++
-		return -1
+	var (
+		code      *jit.Code
+		cached    *jit.CachedCode
+		codeBytes int
+		blockID   uint64
+	)
+	if cache := h.k.cfg.JITCache; cache != nil {
+		var (
+			hit bool
+			err error
+		)
+		cached, hit, err = cache.GetOrCompile(module, uint64(len(mem)))
+		if err != nil {
+			h.stats.Refused++
+			return -1
+		}
+		code = cached.Code()
+		codeBytes = cached.CodeBytes()
+		blockID = cached.BlockID()
+		if hit {
+			h.stats.CacheHits++
+		} else {
+			h.stats.CacheMisses++
+		}
+	} else {
+		f, err := jit.Parse(module, uint64(len(mem)))
+		if err != nil {
+			h.stats.Refused++
+			return -1
+		}
+		p, err := jit.Compile(f, uint64(len(mem)))
+		if err != nil {
+			h.stats.Refused++
+			return -1
+		}
+		code, err = jit.Load(p)
+		if err != nil {
+			h.stats.Refused++
+			return -1
+		}
+		codeBytes = 4 * len(p.Code)
 	}
 	s := h.slots[slot]
 	if s == nil {
@@ -137,23 +187,38 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 	} else {
 		// kw_cpu_init forgets slots without freeing them: a compile
 		// into an installed slot replaces its code.
-		s.code.Free()
+		s.release()
 		h.stats.Freed++
 	}
 	s.code = code
+	s.cached = cached
 	frame := h.frame
 	yield := h.yieldFn
-	m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
-		r, err := code.Call4(frame, memory(m), x, cpu, irqp, jl, yield)
-		if err != nil {
-			panic(err)
+	if blocks := h.k.cfg.Blocks; blocks != nil {
+		if cached == nil {
+			blockID = jit.BlockID(module)
 		}
-		return r
-	})
+		m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
+			blocks.Block(blockID)
+			r, err := code.Call4(frame, memory(m), x, cpu, irqp, jl, yield)
+			if err != nil {
+				panic(err)
+			}
+			return r
+		})
+	} else {
+		m.T0[slot] = jitFunc(func(m *base.Module, x, cpu, irqp, jl int64) int64 {
+			r, err := code.Call4(frame, memory(m), x, cpu, irqp, jl, yield)
+			if err != nil {
+				panic(err)
+			}
+			return r
+		})
+	}
 	h.stats.Compiled++
 	h.stats.Live = len(h.slots)
 	h.stats.WasmBytes += len(module)
-	h.stats.CodeBytes += 4 * len(p.Code)
+	h.stats.CodeBytes += codeBytes
 	h.stats.CompileTime += time.Since(start)
 	return 0
 }
@@ -182,7 +247,7 @@ func (h *jitHost) free(m *base.Module, slot int32) {
 		return
 	}
 	m.T0[slot] = s.stub
-	s.code.Free()
+	s.release()
 	delete(h.slots, slot)
 	h.stats.Freed++
 	h.stats.Live = len(h.slots)
@@ -205,7 +270,7 @@ func (h *jitHost) release(m *base.Module) {
 		if m != nil && int(slot) >= 0 && int(slot) < len(m.T0) {
 			m.T0[slot] = s.stub
 		}
-		s.code.Free()
+		s.release()
 		delete(h.slots, slot)
 	}
 }

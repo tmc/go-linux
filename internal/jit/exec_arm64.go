@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -44,10 +46,12 @@ type Code struct {
 	minMemory  uint64
 	minCallMem uint64
 	// source is Program.source, and checked its code without
-	// parameter bases, compiled when this code first returns
-	// statusRecheck.
-	source  []byte
-	checked *Code
+	// parameter bases, compiled lazily when this code first returns
+	// statusRecheck. Guarded so a Code shared across goroutines via
+	// Cache is race-free.
+	source    []byte
+	checkedMu sync.Mutex
+	checked   atomic.Pointer[Code]
 	// cleanup discards the code once the Code is unreachable, unless
 	// Free did.
 	cleanup runtime.Cleanup
@@ -116,9 +120,8 @@ func (c *Code) Free() {
 	c.mem = nil
 	c.entry = 0
 	c.resume = nil
-	if c.checked != nil {
-		c.checked.Free()
-		c.checked = nil
+	if chk := c.checked.Swap(nil); chk != nil {
+		chk.Free()
 	}
 }
 
@@ -221,28 +224,41 @@ func (c *Code) callSlow(fr *Frame, mem []byte, base unsafe.Pointer, limit uint64
 			if run != c || c.source == nil {
 				panic("jit: recheck from code without parameter bases")
 			}
-			if c.checked == nil {
-				f, err := Parse(c.source, uint64(len(mem)))
-				if err != nil {
-					return 0, err
+			chk := c.checked.Load()
+			if chk == nil {
+				c.checkedMu.Lock()
+				chk = c.checked.Load()
+				if chk == nil {
+					f, err := Parse(c.source, uint64(len(mem)))
+					if err != nil {
+						c.checkedMu.Unlock()
+						return 0, err
+					}
+					p, err := compile(f, 0)
+					if err != nil {
+						c.checkedMu.Unlock()
+						return 0, err
+					}
+					if err := verify(p); err != nil {
+						c.checkedMu.Unlock()
+						return 0, err
+					}
+					loaded, err := load(p.Code, p.Resume)
+					if err != nil {
+						c.checkedMu.Unlock()
+						return 0, err
+					}
+					loaded.minMemory = p.MinMemory
+					loaded.minCallMem = max(8, p.MinMemory)
+					c.checked.Store(loaded)
+					chk = loaded
 				}
-				p, err := compile(f, 0)
-				if err != nil {
-					return 0, err
-				}
-				if err := verify(p); err != nil {
-					return 0, err
-				}
-				if c.checked, err = load(p.Code, p.Resume); err != nil {
-					return 0, err
-				}
-				c.checked.minMemory = p.MinMemory
-				c.checked.minCallMem = max(8, p.MinMemory)
+				c.checkedMu.Unlock()
 			}
-			if uint64(len(mem)) < c.checked.minMemory {
-				return 0, fmt.Errorf("jit: a memory of %d bytes for code compiled for %d", len(mem), c.checked.minMemory)
+			if uint64(len(mem)) < chk.minMemory {
+				return 0, fmt.Errorf("jit: a memory of %d bytes for code compiled for %d", len(mem), chk.minMemory)
 			}
-			run = c.checked
+			run = chk
 			entry = run.entry
 		default:
 			runtime.KeepAlive(c)
@@ -259,7 +275,7 @@ func (c *Code) callSlow(fr *Frame, mem []byte, base unsafe.Pointer, limit uint64
 
 // ranChecked says whether a call has run the form of the function
 // without parameter bases.
-func (c *Code) ranChecked() bool { return c.checked != nil }
+func (c *Code) ranChecked() bool { return c.checked.Load() != nil }
 
 // selfTest runs a function that returns 42.
 func selfTest() error {

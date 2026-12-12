@@ -27,7 +27,7 @@ func jitModule(instrs ...byte) []byte {
 
 // jitSlotOf is a slot of kwemu's pool in k: one of the table's last
 // entries, holding a stub of the compiled functions' type.
-func jitSlotOf(t *testing.T, k *Kernel) int32 {
+func jitSlotOf(t testing.TB, k *Kernel) int32 {
 	t.Helper()
 	for slot := len(k.mod.T0) - 1; slot >= len(k.mod.T0)-jitSlots && slot > 0; slot-- {
 		if _, ok := k.mod.T0[slot].(jitFunc); ok {
@@ -165,4 +165,196 @@ func nativeCode(t testing.TB) {
 		t.Skipf("no native code on %s/%s: %v", runtime.GOOS, runtime.GOARCH, err)
 	}
 	t.Fatalf("the JIT does not run on %s/%s, which it is built for: %v", runtime.GOOS, runtime.GOARCH, err)
+}
+
+type recordBlockHook struct {
+	ids []uint64
+}
+
+func (r *recordBlockHook) Block(id uint64) {
+	r.ids = append(r.ids, id)
+}
+
+func TestJITBlockHookDisabled(t *testing.T) {
+	hook := &recordBlockHook{}
+	k := newKernel(t, Config{JIT: false, Blocks: hook})
+	s := newScratch(k)
+	mod := jitModule(0x42, 7)
+	if caps := k.jit.caps(); caps != 0 {
+		t.Fatalf("caps = %d with JIT: false, want 0", caps)
+	}
+	if got := k.jit.compile(k.mod, int64(s.put(mod)), int64(len(mod)), jitSlotOf(t, k)); got != -1 {
+		t.Fatalf("compile = %d with JIT: false, want -1", got)
+	}
+	if len(hook.ids) != 0 {
+		t.Fatalf("hook fired %d times with JIT: false, want 0", len(hook.ids))
+	}
+}
+
+func TestJITBlockHookRefusedAndFree(t *testing.T) {
+	nativeCode(t)
+	hook := &recordBlockHook{}
+	k := newKernel(t, Config{JIT: true, Blocks: hook})
+	h, s := k.jit, newScratch(k)
+	slot := jitSlotOf(t, k)
+	stub := k.mod.T0[slot]
+
+	// Refused module must not fire hook or touch the slot.
+	bad := []byte("not a wasm module")
+	if got := h.compile(k.mod, int64(s.put(bad)), int64(len(bad)), slot); got != -1 {
+		t.Fatalf("compile(bad) = %d, want -1", got)
+	}
+	if len(hook.ids) != 0 {
+		t.Fatalf("hook fired on refused module: %v", hook.ids)
+	}
+
+	valid := jitModule(0x42, 42)
+	wantID := jit.BlockID(valid)
+	if got := h.compile(k.mod, int64(s.put(valid)), int64(len(valid)), slot); got != 0 {
+		t.Fatalf("compile(valid) = %d, want 0", got)
+	}
+	if len(hook.ids) != 0 {
+		t.Fatalf("hook fired during compile before execution: %v", hook.ids)
+	}
+	f, ok := k.mod.T0[slot].(jitFunc)
+	if !ok {
+		t.Fatalf("slot holds %T, want jitFunc", k.mod.T0[slot])
+	}
+	for range 3 {
+		if got := f(k.mod, 0, 0, 0, 0); got != 42 {
+			t.Fatalf("call = %d, want 42", got)
+		}
+	}
+	if len(hook.ids) != 3 {
+		t.Fatalf("hook fired %d times, want 3", len(hook.ids))
+	}
+	for i, got := range hook.ids {
+		if got != wantID {
+			t.Fatalf("hook.ids[%d] = %#x, want %#x", i, got, wantID)
+		}
+	}
+
+	// free restores the stub; hook must not fire again through the slot.
+	h.free(k.mod, slot)
+	if reflect.ValueOf(k.mod.T0[slot]).Pointer() != reflect.ValueOf(stub).Pointer() {
+		t.Fatal("free did not restore stub")
+	}
+	if len(hook.ids) != 3 {
+		t.Fatalf("hook count changed after free: %d", len(hook.ids))
+	}
+}
+
+func TestJITBlockHookSharedCache(t *testing.T) {
+	nativeCode(t)
+	cache := jit.NewCache(16)
+	t.Cleanup(func() {
+		if err := cache.Close(); err != nil {
+			t.Errorf("cache close: %v", err)
+		}
+	})
+
+	mod1 := jitModule(0x42, 11)
+	mod2 := jitModule(0x42, 22)
+	want1 := jit.BlockID(mod1)
+	want2 := jit.BlockID(mod2)
+	if want1 == want2 {
+		t.Fatalf("distinct modules collided on BlockID %#x", want1)
+	}
+
+	run := func(cfg Config) JITStats {
+		k := newKernel(t, cfg)
+		h, s := k.jit, newScratch(k)
+		slot := jitSlotOf(t, k)
+		for _, tc := range []struct {
+			mod  []byte
+			want int64
+		}{
+			{mod1, 11},
+			{mod2, 22},
+		} {
+			if got := h.compile(k.mod, int64(s.put(tc.mod)), int64(len(tc.mod)), slot); got != 0 {
+				t.Fatalf("compile = %d, want 0", got)
+			}
+			f := k.mod.T0[slot].(jitFunc)
+			if got := f(k.mod, 0, 0, 0, 0); got != tc.want {
+				t.Fatalf("call = %d, want %d", got, tc.want)
+			}
+		}
+		return k.JITStats()
+	}
+
+	hookA := &recordBlockHook{}
+	hookB := &recordBlockHook{}
+	hookUncached := &recordBlockHook{}
+
+	stA := run(Config{JIT: true, JITCache: cache, Blocks: hookA})
+	stB := run(Config{JIT: true, JITCache: cache, Blocks: hookB})
+	stNil := run(Config{JIT: true, JITCache: cache})
+	_ = run(Config{JIT: true, Blocks: hookUncached})
+
+	if stA.CacheMisses != 2 || stB.CacheHits != 2 || stNil.CacheHits != 2 {
+		t.Fatalf("cache stats A=%+v B=%+v nil=%+v; want A misses=2, B hits=2, nil hits=2", stA, stB, stNil)
+	}
+	want := []uint64{want1, want2}
+	for name, got := range map[string][]uint64{
+		"hookA":        hookA.ids,
+		"hookB":        hookB.ids,
+		"hookUncached": hookUncached.ids,
+	} {
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s observed %x, want %x", name, got, want)
+		}
+	}
+}
+
+type noopBlockHook struct{}
+
+func (*noopBlockHook) Block(uint64) {}
+
+type bitmapBlockHook struct {
+	prev uint64
+	bits [65536]byte
+}
+
+func (b *bitmapBlockHook) Block(id uint64) {
+	b.bits[((b.prev>>1)^id)&0xffff]++
+	b.prev = id
+}
+
+func BenchmarkJITBlockHook(b *testing.B) {
+	nativeCode(b)
+	for _, tc := range []struct {
+		name string
+		hook BlockHook
+	}{
+		{"off", nil},
+		{"noop", &noopBlockHook{}},
+		{"bitmap", &bitmapBlockHook{}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			k, err := New(Config{MemoryBytes: 64 << 20, JIT: true, Blocks: tc.hook})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() {
+				if err := k.Close(); err != nil {
+					b.Errorf("close: %v", err)
+				}
+			})
+			s := newScratch(k)
+			slot := jitSlotOf(b, k)
+			mod := jitModule(0x42, 7)
+			if got := k.jit.compile(k.mod, int64(s.put(mod)), int64(len(mod)), slot); got != 0 {
+				b.Fatalf("compile = %d, want 0", got)
+			}
+			f := k.mod.T0[slot].(jitFunc)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if got := f(k.mod, 0, 0, 0, 0); got != 7 {
+					b.Fatalf("call = %d, want 7", got)
+				}
+			}
+		})
+	}
 }
