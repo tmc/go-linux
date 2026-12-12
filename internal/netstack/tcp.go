@@ -263,7 +263,7 @@ func (s *Stack) tcpInput(seg []byte, dst uint32, borrowed bool) {
 		c = &tcpConn{
 			stack: s, key: key, state: tcpConnecting,
 			irs: seq, rcvNxt: seq + 1,
-			iss: rand.Uint32(), mss: max(mss, 64), sndWS: wscale,
+			iss: rand.Uint32(), mss: min(max(mss, 64), ownMSS), sndWS: wscale,
 			rto: retransmitTimeout,
 		}
 		if scaled {
@@ -582,7 +582,7 @@ func (c *tcpConn) input(flags byte, seq, ack uint32, window uint16, payload []by
 		c.send(flagRST, ack, 0, nil)
 		return
 	}
-	if seqDiff(c.sndUna, ack) <= 0 {
+	if seqDiff(c.sndUna, ack) <= 0 && seqDiff(ack, c.sndNxt) <= 0 {
 		c.sndWL = ack + uint32(window)<<c.sndWS
 	}
 	if c.sndUna == c.sndNxt {

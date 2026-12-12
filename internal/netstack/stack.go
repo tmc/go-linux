@@ -359,6 +359,9 @@ func (s *Stack) icmpInput(msg []byte, src, dst uint32, quote []byte) {
 		return
 	}
 	if dst == gatewayIP || dst == dnsIP {
+		if len(msg) > maxPayload {
+			return // no fragments: a reply beyond the guest's MTU is lost
+		}
 		f, p := s.frame(s.guestMAC, dst, src, protoICMP, len(msg))
 		copy(p, msg)
 		p[0], p[2], p[3] = 0, 0, 0

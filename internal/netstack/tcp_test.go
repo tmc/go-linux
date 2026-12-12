@@ -516,3 +516,90 @@ func TestClosedWindowIsProbed(t *testing.T) {
 		t.Errorf("after the window opened the guest got %q, want %q", got, "hello")
 	}
 }
+
+// A guest SYN that advertises an MSS larger than the link's MTU is
+// clamped to ownMSS so emitted frames never exceed maxFrameSize.
+func TestGuestMSSIsClampedToMTU(t *testing.T) {
+	b, l := newPipes(), newLink()
+	s := New(b, l.deliver)
+	defer s.Close()
+	g := newGuestConn(s, 40014)
+	// MSS option: kind=2, len=4, value=65535.
+	g.sendAt(g.nxt, flagSYN, []byte{2, 4, 0xff, 0xff}, nil)
+	g.nxt++
+	synAck := next(t, l)
+	if synAck.flags != flagSYN|flagACK {
+		t.Fatalf("answer to SYN: flags %#x", synAck.flags)
+	}
+	g.rcv = synAck.seq + 1
+	g.send(flagACK, nil)
+	remote := b.remote(t)
+	write(t, remote, string(bytes.Repeat([]byte("a"), 3000)))
+	var sizes []int
+	for got := 0; got < 3000; {
+		f := l.next(t)
+		if len(f) > maxFrameSize {
+			t.Fatalf("frame length %d exceeds maxFrameSize %d", len(f), maxFrameSize)
+		}
+		if ipLen := int(binary.BigEndian.Uint16(f[16:])); ipLen != len(f)-14 {
+			t.Fatalf("IPv4 total length %d does not match frame payload %d", ipLen, len(f)-14)
+		}
+		p := f[34:]
+		if sum := transportSum(p, binary.BigEndian.Uint32(f[26:]), binary.BigEndian.Uint32(f[30:]), protoTCP); sum != 0 {
+			t.Fatalf("checksum does not verify (%#x)", sum)
+		}
+		payload := p[int(p[12]>>4)*4:]
+		if len(payload) == 0 {
+			continue
+		}
+		sizes = append(sizes, len(payload))
+		got += len(payload)
+	}
+	if len(sizes) != 3 || sizes[0] != ownMSS || sizes[1] != ownMSS || sizes[2] != 3000-2*ownMSS {
+		t.Errorf("segment sizes %v, want [%d %d %d]", sizes, ownMSS, ownMSS, 3000-2*ownMSS)
+	}
+}
+
+// An ACK acknowledging bytes beyond sndNxt must not advance or wrap
+// the send window edge (sndWL).
+func TestFutureACKDoesNotCorruptSendWindow(t *testing.T) {
+	b, l := newPipes(), newLink()
+	s := New(b, l.deliver)
+	defer s.Close()
+	g := newGuestConn(s, 40015)
+	g.connect(t, l)
+	remote := b.remote(t)
+
+	key := flowKey{guestPort: g.port, ip: remoteIP, port: g.dstPort}
+	s.mu.Lock()
+	wantWL := s.tcp[key].sndWL
+	s.mu.Unlock()
+
+	// Send a future ACK (ack > sndNxt) with a small window, and another
+	// whose ack+window wraps past sndNxt+2^31. Neither may move sndWL.
+	for _, tc := range []struct {
+		ack    uint32
+		window uint16
+	}{
+		{g.rcv + 100, 0},
+		{g.rcv + 0x7fffffff, 0x1000},
+	} {
+		savedRcv, savedWin := g.rcv, g.window
+		g.rcv, g.window = tc.ack, tc.window
+		g.sendAt(g.nxt, flagACK, nil, nil)
+		g.rcv, g.window = savedRcv, savedWin
+
+		s.mu.Lock()
+		gotWL := s.tcp[key].sndWL
+		s.mu.Unlock()
+		if gotWL != wantWL {
+			t.Fatalf("after future ACK %d (window %d): sndWL = %d, want %d", tc.ack, tc.window, gotWL, wantWL)
+		}
+	}
+
+	// Data from the remote still flows without stalling.
+	write(t, remote, "hello")
+	if got := string(g.receive(t, l, 5)); got != "hello" {
+		t.Errorf("the guest got %q, want %q", got, "hello")
+	}
+}

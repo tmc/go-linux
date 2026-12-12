@@ -273,3 +273,36 @@ func TestHostileFramesAreSurvived(t *testing.T) {
 		s.Input(f[:rng.IntN(len(f)+1)])
 	}
 }
+
+func TestOversizedICMPEchoIsDropped(t *testing.T) {
+	l := newLink()
+	s := New(nowhere{}, l.deliver)
+	defer s.Close()
+
+	// An ICMP echo request larger than maxPayload must be dropped so
+	// the stack never emits a frame exceeding maxFrameSize.
+	oversized := make([]byte, maxPayload+1)
+	oversized[0] = 8 // echo request
+	binary.BigEndian.PutUint16(oversized[4:], 0x1111)
+	s.Input(guestFrame(gatewayIP, protoICMP, oversized))
+
+	// A boundary echo request of exactly maxPayload bytes is answered.
+	boundary := make([]byte, maxPayload)
+	boundary[0] = 8 // echo request
+	binary.BigEndian.PutUint16(boundary[4:], 0x2222)
+	s.Input(guestFrame(gatewayIP, protoICMP, boundary))
+
+	f := l.next(t)
+	if len(f) != maxFrameSize {
+		t.Fatalf("reply frame length %d, want %d", len(f), maxFrameSize)
+	}
+	if f[23] != protoICMP || f[34] != 0 {
+		t.Fatalf("reply protocol %d, type %d; want ICMP echo reply", f[23], f[34])
+	}
+	if id := binary.BigEndian.Uint16(f[38:]); id != 0x2222 {
+		t.Fatalf("reply id %#x, want 0x2222 (oversized request was not dropped)", id)
+	}
+	if sum := fold(sum16(f[34:], 0)); sum != 0 {
+		t.Errorf("reply ICMP checksum does not verify (%#x)", sum)
+	}
+}
