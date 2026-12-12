@@ -3,6 +3,8 @@ package kernel
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/goccy/go-linux/internal/vsock"
 	"github.com/goccy/linuxwasm2go/base"
@@ -16,28 +18,79 @@ type vsockDevice struct {
 
 	mu sync.Mutex
 	// toGuest are the packets the kernel has not taken yet, oldest
-	// first starting at toGuestHead.
-	toGuest     [][]byte
-	toGuestHead int
+	// first starting at toGuestHead. With Config.Deterministic a packet
+	// waits in held until the kernel's idle wait admits it (see
+	// deliverIRQs).
+	toGuest, held [][]byte
+	toGuestHead   int
+	// With Config.Deterministic, fromGuest are the guest's packets the
+	// host has not been handed yet (see handOver), and sentSince is the
+	// host time (UnixNano) the oldest was sent, zero for none.
+	fromGuest [][]byte
+	sentSince atomic.Int64
+}
+
+// handOver hands the host the packets the guest sent since the last
+// call. A deterministic kernel calls it in its idle wait: the host then
+// reacts to all the guest sent before it waited, and never to a part
+// of it while the guest goes on. Only the kernel's goroutine calls it,
+// without admitMu.
+func (v *vsockDevice) handOver() {
+	v.mu.Lock()
+	pkts := v.fromGuest
+	v.fromGuest = nil
+	v.sentSince.Store(0)
+	v.mu.Unlock()
+	v.host.HandlePackets(pkts)
 }
 
 func newVsockDevice(k *Kernel) *vsockDevice {
 	v := &vsockDevice{k: k}
 	v.host = vsock.NewHost(v.deliver)
+	if k.cfg.Deterministic {
+		v.host.Lockstep(k.wakeIdle)
+	}
 	return v
 }
 
 // deliver queues a packet for the guest and raises the interrupt. Any
 // goroutine may call it.
 func (v *vsockDevice) deliver(pkt []byte) {
+	if v.k.cfg.Deterministic {
+		v.k.admitMu.Lock()
+		defer v.k.admitMu.Unlock()
+	}
 	v.mu.Lock()
-	v.toGuest = append(v.toGuest, pkt)
+	if v.k.cfg.Deterministic {
+		v.held = append(v.held, pkt)
+	} else {
+		v.toGuest = append(v.toGuest, pkt)
+	}
 	v.mu.Unlock()
 	v.k.raiseIRQ(irqVsock)
 }
 
+// admit hands the held packets to the kernel, in an order that does
+// not depend on how the host's goroutines ran.
+func (v *vsockDevice) admit() {
+	v.mu.Lock()
+	v.host.Order(v.held)
+	v.toGuest = append(v.toGuest, v.held...)
+	clear(v.held)
+	v.held = v.held[:0]
+	v.mu.Unlock()
+}
+
 // DialVsock connects to an AF_VSOCK port the guest listens on.
+//
+// With cfg.Deterministic it first waits for the kernel to be quiet (see
+// waitQuiet).
 func (k *Kernel) DialVsock(ctx context.Context, port uint32) (*vsock.Conn, error) {
+	if k.cfg.Deterministic {
+		if err := k.waitQuiet(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return k.vsock.host.Dial(ctx, port)
 }
 
@@ -66,6 +119,17 @@ func (d *devices) Wasm_driver_vsock_send(m *base.Module, hdr, data int64, length
 	payload, ok := guestBytes(mem, uint64(data), uint64(uint32(length)))
 	if !ok {
 		return eio
+	}
+	if v := d.k.vsock; d.k.cfg.Deterministic {
+		pkt := make([]byte, 0, len(head)+len(payload))
+		pkt = append(append(pkt, head...), payload...)
+		v.mu.Lock()
+		if len(v.fromGuest) == 0 {
+			v.sentSince.Store(time.Now().UnixNano())
+		}
+		v.fromGuest = append(v.fromGuest, pkt)
+		v.mu.Unlock()
+		return 0
 	}
 	d.k.vsock.host.HandlePacketParts(head, payload)
 	return 0

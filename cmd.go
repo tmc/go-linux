@@ -296,7 +296,12 @@ func (c *Cmd) start(ctx context.Context, command session.Command) error {
 	c.copy(c.Stdout, p.Stdout(), c.stdoutPipe)
 	c.copy(c.Stderr, p.Stderr(), c.stderrPipe)
 	stdin := c.Stdin
+	// The input's copy is a member of the connection, which a guest in
+	// lockstep waits for; this goroutine is one no longer.
+	conn.Join()
+	defer conn.Leave()
 	go func() {
+		defer conn.Leave()
 		if stdin != nil {
 			// The program may exit without reading its input: a write
 			// that fails ends the copy and is not the caller's error. A

@@ -509,3 +509,100 @@ func TestConnRxReleasedWhenDrained(t *testing.T) {
 	}
 	conn.mu.Unlock()
 }
+
+// A host in lockstep is busy from the guest's packet that wakes a member
+// of a connection until the member waits for the guest again or leaves,
+// and waits for the guest while a connection it dialed is open.
+func TestLockstep(t *testing.T) {
+	g := newGuest(t)
+	g.host.Lockstep(func() {})
+	settled := func() bool {
+		s, _ := g.host.Settled()
+		return s
+	}
+	waiting := func() bool {
+		_, w := g.host.Settled()
+		return w
+	}
+	eventually := func(what string, f func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !f(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: not within 10s", what)
+			}
+		}
+	}
+
+	conns := make(chan *Conn)
+	go func() {
+		c, err := g.host.Dial(context.Background(), 5)
+		if err != nil {
+			t.Error(err)
+		}
+		conns <- c
+	}()
+	req := g.expect(opRequest)
+	eventually("settled while Dial waits for the answer", settled)
+	if !waiting() {
+		t.Error("not waiting for the guest during a Dial")
+	}
+	g.send(req, opResponse, 0, 1<<16, 0, nil)
+	if settled() {
+		t.Error("settled right after the guest's answer to a Dial")
+	}
+	c := <-conns
+	if settled() {
+		t.Error("settled while the Dial's caller, a member, neither waits nor has left")
+	}
+
+	read := make(chan string)
+	go func() {
+		b := make([]byte, 5)
+		if _, err := io.ReadFull(c, b); err != nil {
+			t.Errorf("ReadFull: %v", err)
+		}
+		read <- string(b)
+	}()
+	eventually("settled while Read waits for the guest", settled)
+	g.send(req, opReadWrite, 0, 1<<16, 0, []byte("hello"))
+	if settled() {
+		t.Error("settled right after the guest's data woke a Read")
+	}
+	if got := <-read; got != "hello" {
+		t.Fatalf("read %q", got)
+	}
+	c.Leave()
+	if !settled() {
+		t.Error("busy after the only member left")
+	}
+	if !waiting() {
+		t.Error("not waiting for the guest with a dialed connection open")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if waiting() {
+		t.Error("waiting for the guest after the dialed connection closed")
+	}
+}
+
+func TestOrder(t *testing.T) {
+	pkt := func(hostPort, guestPort uint32, op uint16) []byte {
+		return encodePacket(header{srcPort: hostPort, dstPort: guestPort, op: op}, nil)
+	}
+	pkts := [][]byte{pkt(9, 1, opReadWrite), pkt(7, 1, opShutdown), pkt(7, 1, opCreditUpdate), pkt(9, 1, opShutdown), pkt(7, 1, opReadWrite), pkt(8, 2, opRequest), pkt(7, 1, opCreditRequest)}
+	newGuest(t).host.Order(pkts)
+	var got []header
+	for _, p := range pkts {
+		got = append(got, decodeHeader(p))
+	}
+	want := []struct {
+		port uint32
+		op   uint16
+	}{{7, opReadWrite}, {7, opCreditRequest}, {7, opCreditUpdate}, {7, opShutdown}, {8, opRequest}, {9, opReadWrite}, {9, opShutdown}}
+	for i, w := range want {
+		if got[i].srcPort != w.port || got[i].op != w.op {
+			t.Errorf("packet %d is port %d op %d, want port %d op %d", i, got[i].srcPort, got[i].op, w.port, w.op)
+		}
+	}
+}

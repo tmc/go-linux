@@ -5,9 +5,12 @@ package kernel
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +58,26 @@ type Config struct {
 	// Syscalls, if non-nil, sees every system call of the guest's
 	// tasks, and may fail or replace any of them.
 	Syscalls SyscallHook
+	// Deterministic replaces the host's entropy (when Rand is nil) with
+	// a ChaCha8 PRNG seeded from Seed and advances the monotonic clock
+	// deterministically.
+	Deterministic bool
+	// Seed seeds the ChaCha8 PRNG when Deterministic is true and Rand is
+	// nil. It has no effect otherwise.
+	Seed int64
+	// Rand supplies the host entropy for WASI random_get. When nil and
+	// Deterministic is true, a ChaCha8 PRNG seeded from Seed is used;
+	// otherwise crypto/rand.Reader is used.
+	Rand io.Reader
+	// Clock supplies the guest's wall-clock time (CLOCK_REALTIME). Nil
+	// uses a fixed epoch plus the monotonic clock when Deterministic is
+	// true, or time.Now otherwise.
+	Clock func() time.Time
+	// OnFallback, if non-nil, is called with what happened each time a
+	// Deterministic kernel stops waiting for lockstep after detHoldMax
+	// and goes on in a way that depends on the host's timing. It is
+	// called from any goroutine and must not block.
+	OnFallback func(what string)
 }
 
 // ExitKind says how a kernel run ended.
@@ -82,6 +105,9 @@ type Result struct {
 // ErrStepLimit reports a kernel that reached Config.StepLimit.
 var ErrStepLimit = errors.New("kernel: step limit reached")
 
+// ErrStopped reports an operation on a kernel that has already stopped.
+var ErrStopped = errors.New("kernel: stopped")
+
 // Kernel is one booted (or bootable) kernel instance.
 type Kernel struct {
 	cfg Config
@@ -91,6 +117,16 @@ type Kernel struct {
 	entry func(*base.Module)
 	// start is the host time of the kernel's monotonic clock's zero.
 	start time.Time
+	// vclock is the virtual monotonic clock in nanoseconds when
+	// cfg.Deterministic is set.
+	vclock atomic.Uint64
+	// vclockBudget is nanoseconds of host-granted virtual-clock
+	// fast-forward budget when cfg.Deterministic is set.
+	vclockBudget atomic.Int64
+	// rand is the entropy source used by Random_get when non-nil
+	// (either cfg.Rand or a ChaCha8 PRNG seeded from cfg.Seed when
+	// cfg.Deterministic is true).
+	rand io.Reader
 
 	wasi  *wasi
 	tasks *tasks
@@ -102,6 +138,27 @@ type Kernel struct {
 	// pendingIRQs are interrupt bits raised by the host and not yet
 	// written into the kernel's word (see raiseIRQ).
 	pendingIRQs atomic.Uint32
+	// With cfg.Deterministic, heldSince is the host time (UnixNano)
+	// pendingIRQs last became non-zero, and admitMu is held to queue
+	// data for the guest with its interrupt and to hand both to the
+	// kernel (see deliverIRQs).
+	heldSince atomic.Int64
+	admitMu   sync.Mutex
+	// busyGuest is set, with cfg.Deterministic, from a fallback for a
+	// guest that keeps busy until its next idle wait (see deliverIRQs).
+	busyGuest atomic.Bool
+	// expected counts the host's waits for the guest that Expect
+	// began.
+	expected atomic.Int32
+	// quiet is closed while a deterministic kernel waits in its idle
+	// wait with nothing to take and the host is settled (see
+	// waitQuiet); quietMu guards it.
+	quietMu sync.Mutex
+	quiet   chan struct{}
+	// busySince is when the idle wait of a deterministic kernel last
+	// found the host busy after it was settled, zero while it is
+	// settled. Only the kernel's goroutine uses it.
+	busySince time.Time
 
 	// done is closed once the kernel has exited or was stopped. Every
 	// suspension point of the kernel watches it and unwinds its stack.
@@ -163,7 +220,15 @@ func New(cfg Config) (*Kernel, error) {
 		start:     time.Now(),
 		done:      make(chan struct{}),
 		wake:      make(chan struct{}, 1),
+		quiet:     make(chan struct{}),
 		snapshots: make(chan *snapshotRequest, 1),
+	}
+	if cfg.Rand != nil {
+		k.rand = cfg.Rand
+	} else if cfg.Deterministic {
+		var key [32]byte
+		binary.LittleEndian.PutUint64(key[:], uint64(cfg.Seed))
+		k.rand = rand.NewChaCha8(key)
 	}
 	k.wasi = newWASI(k)
 	k.tasks = newTasks(k)
@@ -285,6 +350,138 @@ func (k *Kernel) Input(p []byte) {
 	k.wakeIdle()
 }
 
+// AdvanceClock adds d to a deterministic kernel's virtual-clock
+// fast-forward budget, wakes an idle wait so pending timers can jump
+// ahead without waiting in real wall time, and waits until the kernel
+// has consumed the budget and returned to its quiet idle point (see
+// waitQuiet).
+func (k *Kernel) AdvanceClock(d time.Duration) error {
+	if !k.cfg.Deterministic {
+		return errors.New("kernel: AdvanceClock requires Deterministic")
+	}
+	if k.exited() {
+		return ErrStopped
+	}
+	if d <= 0 {
+		return nil
+	}
+	add := int64(d)
+	k.quietMu.Lock()
+	for {
+		cur := k.vclockBudget.Load()
+		var next int64
+		if cur > math.MaxInt64-add {
+			next = math.MaxInt64
+		} else {
+			next = cur + add
+		}
+		if k.vclockBudget.CompareAndSwap(cur, next) {
+			break
+		}
+	}
+	select {
+	case <-k.quiet:
+		k.quiet = make(chan struct{})
+	default:
+	}
+	quiet := k.quiet
+	k.quietMu.Unlock()
+	k.wakeIdle()
+	if !k.started.Load() {
+		return nil
+	}
+	t := time.NewTimer(detHoldMax)
+	defer t.Stop()
+	select {
+	case <-quiet:
+		return nil
+	case <-t.C:
+		k.fallback("advance clock: the guest was not quiet")
+		k.busyGuest.Store(true)
+		return nil
+	case <-k.done:
+		return ErrStopped
+	}
+}
+
+// takeClockBudget atomically deducts up to limit nanoseconds from
+// vclockBudget (or the entire budget if limit <= 0) and returns the
+// amount taken.
+func (k *Kernel) takeClockBudget(limit int64) int64 {
+	for {
+		cur := k.vclockBudget.Load()
+		if cur <= 0 {
+			return 0
+		}
+		take := cur
+		if limit > 0 && take > limit {
+			take = limit
+		}
+		if k.vclockBudget.CompareAndSwap(cur, cur-take) {
+			return take
+		}
+	}
+}
+
+// Expect tells a deterministic kernel that the host waits for the guest
+// until the returned function is called, so that the guest's timers run
+// meanwhile (see waitDeterministic). Waits in a vsock Dial and on a
+// connection the host dialed need no Expect.
+func (k *Kernel) Expect() (done func()) {
+	if !k.cfg.Deterministic {
+		return func() {}
+	}
+	k.expected.Add(1)
+	k.wakeIdle()
+	return func() {
+		k.expected.Add(-1)
+		k.wakeIdle()
+	}
+}
+
+// setQuiet records whether the kernel is quiet (see waitQuiet).
+func (k *Kernel) setQuiet(quiet bool) {
+	k.quietMu.Lock()
+	defer k.quietMu.Unlock()
+	if quiet && k.vclockBudget.Load() > 0 {
+		quiet = false
+	}
+	select {
+	case <-k.quiet:
+		if !quiet {
+			k.quiet = make(chan struct{})
+		}
+	default:
+		if quiet {
+			close(k.quiet)
+		}
+	}
+}
+
+// waitQuiet waits until a deterministic kernel is quiet: it waits in
+// its idle wait with nothing to take, and the host is settled. A new
+// connection the host starts there reaches the guest at a point that
+// does not depend on the host's timing, after the guest took all that
+// the host sent before. A kernel not quiet within detHoldMax, one busy
+// or one that the host keeps busy, is not waited for further.
+func (k *Kernel) waitQuiet(ctx context.Context) error {
+	k.quietMu.Lock()
+	quiet := k.quiet
+	k.quietMu.Unlock()
+	t := time.NewTimer(detHoldMax)
+	defer t.Stop()
+	select {
+	case <-quiet:
+	case <-t.C:
+		k.fallback("new connection: the guest was not quiet")
+		k.busyGuest.Store(true)
+	case <-k.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
+}
+
 func (k *Kernel) wakeIdle() {
 	select {
 	case k.wake <- struct{}{}:
@@ -332,8 +529,19 @@ func (k *Kernel) exited() bool {
 // monotonicNs is the kernel's monotonic clock: nanoseconds since the
 // instance was made.
 func (k *Kernel) monotonicNs() uint64 {
+	if k.cfg.Deterministic {
+		return k.vclock.Add(detStepNs)
+	}
 	return uint64(time.Since(k.start))
 }
+
+const (
+	// detStepNs is how far the virtual monotonic clock advances per read.
+	detStepNs = 20_000
+	// detEpochNs is the default wall-clock base (2027-01-15T08:00:00Z)
+	// when Deterministic is set without a custom Clock.
+	detEpochNs = 1_800_000_000_000_000_000
+)
 
 var errTrap = errors.New("kernel: trap")
 

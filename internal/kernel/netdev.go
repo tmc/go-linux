@@ -48,9 +48,12 @@ type netDevice struct {
 
 	mu sync.Mutex
 	// toGuest is a ring buffer of frames the kernel has not taken yet.
+	// With Config.Deterministic a frame waits in held until the
+	// kernel's idle wait admits it (see deliverIRQs).
 	toGuest [maxQueuedFrames][]byte
 	head    int
 	count   int
+	held    [][]byte
 }
 
 // maxQueuedFrames bounds the frames waiting for the guest. A guest
@@ -73,12 +76,22 @@ func (n *netDevice) attach(host Network) {
 // deliver queues a frame for the guest and raises the interrupt. Any
 // goroutine may call it.
 func (n *netDevice) deliver(frame []byte) {
+	if n.k.cfg.Deterministic {
+		n.k.admitMu.Lock()
+		defer n.k.admitMu.Unlock()
+	}
 	n.mu.Lock()
-	if n.count >= maxQueuedFrames {
+	if n.count+len(n.held) >= maxQueuedFrames {
 		n.mu.Unlock()
 		if n.recycler != nil {
 			n.recycler.Recycle(frame)
 		}
+		return
+	}
+	if n.k.cfg.Deterministic {
+		n.held = append(n.held, frame)
+		n.mu.Unlock()
+		n.k.raiseIRQ(irqNet)
 		return
 	}
 	wasEmpty := n.count == 0
@@ -96,21 +109,29 @@ func (n *netDevice) deliverBatch(frames [][]byte) {
 	if len(frames) == 0 {
 		return
 	}
+	if n.k.cfg.Deterministic {
+		n.k.admitMu.Lock()
+		defer n.k.admitMu.Unlock()
+	}
 	n.mu.Lock()
 	wasEmpty := n.count == 0
 	queued := 0
 	var dropped [][]byte
 	for i, frame := range frames {
-		if n.count >= maxQueuedFrames {
+		if n.count+len(n.held) >= maxQueuedFrames {
 			dropped = frames[i:]
 			break
 		}
-		n.toGuest[(n.head+n.count)&maxQueuedFramesMask] = frame
-		n.count++
+		if n.k.cfg.Deterministic {
+			n.held = append(n.held, frame)
+		} else {
+			n.toGuest[(n.head+n.count)&maxQueuedFramesMask] = frame
+			n.count++
+		}
 		queued++
 	}
 	n.mu.Unlock()
-	if wasEmpty && queued > 0 {
+	if queued > 0 && (n.k.cfg.Deterministic || wasEmpty) {
 		n.k.raiseIRQ(irqNet)
 	}
 	if n.recycler != nil {
@@ -118,6 +139,18 @@ func (n *netDevice) deliverBatch(frames [][]byte) {
 			n.recycler.Recycle(frame)
 		}
 	}
+}
+
+// admit hands the held frames to the kernel.
+func (n *netDevice) admit() {
+	n.mu.Lock()
+	for _, frame := range n.held {
+		n.toGuest[(n.head+n.count)&maxQueuedFramesMask] = frame
+		n.count++
+	}
+	clear(n.held)
+	n.held = n.held[:0]
+	n.mu.Unlock()
 }
 
 // Wasm_driver_net_init is the driver's probe: it is given where to put

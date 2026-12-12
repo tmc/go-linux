@@ -63,7 +63,9 @@ type Config struct {
 
 // SystemConfig is how the guest's system is set up when it boots: for
 // the whole machine, from its boot on. A machine restored from a
-// snapshot keeps the settings of the one the snapshot was taken of.
+// snapshot keeps the settings of the one the snapshot was taken of,
+// except for Deterministic, Seed, Rand and Clock, which apply to
+// Restore as well.
 type SystemConfig struct {
 	// RandomizeAddresses lays out each process's address space anew
 	// (Linux's address space layout randomization). It is off by
@@ -74,6 +76,45 @@ type SystemConfig struct {
 	// from their input (not of the sandbox: the guest reaches nothing of
 	// the host either way).
 	RandomizeAddresses bool
+	// Deterministic replaces the host's entropy (when Rand is nil) with
+	// a ChaCha8 PRNG seeded from Seed and advances the guest's monotonic
+	// clock deterministically. On Restore, the restored guest reseeds
+	// its PRNG from Seed instead of crypto/rand.
+	//
+	// The guest and the host's side of its sessions, programs and mounts
+	// also run in lockstep, so that when the host's goroutines run does
+	// not change what the guest does: the host takes what the guest sent
+	// when the guest idles; the guest takes what the host sent, all of
+	// it and in a fixed order, only once the host has reacted and waits
+	// for the guest again; a new session starts only at such a point;
+	// and the guest's timers expire only while the host waits for the
+	// guest (a command runs, a Snapshot is taken), so its clock stands
+	// still between commands. A side that stays busy for a second is no
+	// longer waited for, so that a guest that never idles can still be
+	// signaled and a host that waits for something else (a Stdin that
+	// is not written) cannot stop the guest; those cases depend on
+	// timing, as do commands run at the same time and network frames.
+	Deterministic bool
+	// Seed seeds the ChaCha8 PRNG when Deterministic is true and Rand is
+	// nil. It has no effect when Deterministic is false or Rand is
+	// non-nil.
+	Seed int64
+	// Rand supplies the host entropy the guest reads (WASI random_get).
+	// When nil and Deterministic is true, a ChaCha8 PRNG seeded from
+	// Seed is used; when nil and Deterministic is false,
+	// crypto/rand.Reader is used.
+	Rand io.Reader
+	// Clock supplies the guest's wall-clock time (CLOCK_REALTIME). When
+	// nil and Deterministic is true, the wall clock starts from a fixed
+	// epoch plus the guest's monotonic clock; otherwise it reads
+	// time.Now.
+	Clock func() time.Time
+	// OnFallback, if non-nil, is called with a short description each
+	// time a Deterministic machine stops waiting for lockstep after a
+	// second (see Deterministic) and goes on in a way that depends on
+	// the host's timing. A run in which it is never called kept to
+	// lockstep. It is called from any goroutine and must not block.
+	OnFallback func(what string)
 }
 
 // CPUConfig is how the guest's emulated processor runs.
@@ -329,6 +370,11 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 		JIT:                config.CPU.JIT,
 		Syscalls:           config.CPU.Syscalls,
 		RandomizeAddresses: config.System.RandomizeAddresses,
+		Deterministic:      config.System.Deterministic,
+		Seed:               config.System.Seed,
+		Rand:               config.System.Rand,
+		Clock:              config.System.Clock,
+		OnFallback:         config.System.OnFallback,
 	}
 	if cfg.MemoryBytes == 0 && snapshot == nil {
 		cfg.MemoryBytes = DefaultMemoryBytes
@@ -458,6 +504,28 @@ func (s *Snapshot) fits(config Config) error {
 	return nil
 }
 
+// AdvanceClock advances a deterministic machine's virtual clock by d
+// and waits until the guest has consumed the fast-forward budget and
+// returned to its deterministic idle point. While the guest is idle
+// waiting on a timer in deterministic mode, its monotonic clock jumps
+// ahead without waiting in real wall time; when no timer is armed, the
+// idle wait advances the virtual clock by the full budget.
+//
+// AdvanceClock returns an error if System.Deterministic is false, or
+// ErrStopped if the machine has stopped. A non-positive d is a no-op.
+func (vm *Machine) AdvanceClock(d time.Duration) error {
+	if !vm.config.System.Deterministic {
+		return errors.New("linux: AdvanceClock requires System.Deterministic")
+	}
+	if err := vm.kernel.AdvanceClock(d); err != nil {
+		if errors.Is(err, kernel.ErrStopped) {
+			return ErrStopped
+		}
+		return err
+	}
+	return nil
+}
+
 // Close stops the machine and releases it. Programs still running end
 // with it.
 func (vm *Machine) Close() error {
@@ -513,14 +581,19 @@ func (vm *Machine) dialSession(ctx context.Context) (*vsock.Conn, error) {
 		case !errors.Is(err, vsock.ErrRefused):
 			return nil, err
 		}
-		// Refused: the guest has not started its service yet.
+		// Refused: the guest has not started its service yet, and
+		// is to run on until it has.
+		done := vm.kernel.Expect()
 		select {
 		case <-ctx.Done():
+			done()
 			return nil, ctx.Err()
 		case <-vm.kernel.Done():
+			done()
 			return nil, vm.stopped()
 		case <-time.After(retry):
 		}
+		done()
 	}
 }
 
