@@ -3,8 +3,11 @@ package kernel
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
 	"time"
 
 	"github.com/goccy/linuxwasm2go"
@@ -46,6 +49,60 @@ type Snapshot struct {
 	// Network says whether the kernel had a network device. A restore
 	// needs the same: the kernel keeps the drivers it booted with.
 	Network bool
+
+	// cow is an optional immutable copy-on-write backing image prepared
+	// by PrepareCoW. Guarded by cowMu so Snapshot stays copyable by value.
+	cow *cowImage
+}
+
+var cowMu sync.Mutex
+
+// PrepareCoW materializes the snapshot's guest memory into an immutable
+// anonymous backing file (memfd on Linux, unlinked temp file on macOS)
+// so each Restore maps guest memory via a single mmap(MAP_PRIVATE)
+// syscall instead of copying Pages. Safe for concurrent calls and
+// idempotent; a no-op on platforms without CoW support.
+func (s *Snapshot) PrepareCoW() error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	if !cowSupported {
+		return nil
+	}
+	cowMu.Lock()
+	if s.cow != nil {
+		cowMu.Unlock()
+		return nil
+	}
+	cowMu.Unlock()
+
+	img, err := buildCoWImage(s)
+	if err != nil {
+		return err
+	}
+	cowMu.Lock()
+	if s.cow == nil {
+		s.cow = img
+		img = nil
+	}
+	cowMu.Unlock()
+	if img != nil {
+		img.close()
+	}
+	return nil
+}
+
+// HasCoW reports whether PrepareCoW has backed this snapshot with an
+// OS copy-on-write mapping.
+func (s *Snapshot) HasCoW() bool {
+	return s.getCoW() != nil
+}
+
+func (s *Snapshot) getCoW() *cowImage {
+	cowMu.Lock()
+	c := s.cow
+	cowMu.Unlock()
+	return c
 }
 
 // PageRun is a run of consecutive guest pages of a Snapshot.
@@ -261,6 +318,25 @@ func (s *Snapshot) Validate() error {
 	return nil
 }
 
+func validateRestore(cfg *Config, s *Snapshot) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	if cfg.MemoryBytes == 0 {
+		cfg.MemoryBytes = s.MemoryBytes
+	}
+	if cfg.MemoryBytes != s.MemoryBytes {
+		return fmt.Errorf("kernel: the snapshot has %d bytes of memory, the configuration asks for %d", s.MemoryBytes, cfg.MemoryBytes)
+	}
+	if had := s.Network; had != (cfg.Network != nil) {
+		if had {
+			return errors.New("kernel: the snapshot has a network device, the configuration has none")
+		}
+		return errors.New("kernel: the snapshot has no network device, the configuration has one")
+	}
+	return nil
+}
+
 // Restore instantiates the kernel a snapshot saved, ready to Run on
 // from the snapshot. cfg is what New takes, with these differences:
 // MemoryBytes must be the snapshot's size or zero, Cmdline and Initrd
@@ -272,20 +348,36 @@ func (s *Snapshot) Validate() error {
 // monotonic clock from the snapshot, reseeds its random number
 // generator, and resets every AF_VSOCK connection the saved kernel had.
 func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
-	if err := s.Validate(); err != nil {
+	if err := validateRestore(&cfg, s); err != nil {
 		return nil, err
 	}
-	if cfg.MemoryBytes == 0 {
-		cfg.MemoryBytes = s.MemoryBytes
-	}
-	if cfg.MemoryBytes != s.MemoryBytes {
-		return nil, fmt.Errorf("kernel: the snapshot has %d bytes of memory, the configuration asks for %d", s.MemoryBytes, cfg.MemoryBytes)
-	}
-	if had := s.Network; had != (cfg.Network != nil) {
-		if had {
-			return nil, errors.New("kernel: the snapshot has a network device, the configuration has none")
+	cow := s.getCoW()
+	mapped, err := base.MapMemory(int(s.MemoryBytes))
+	if err == nil {
+		if cow != nil {
+			return restoreOnMemory(cfg, s, cow, mapped, nil)
 		}
-		return nil, errors.New("kernel: the snapshot has no network device, the configuration has one")
+		k, size, err := newKernelBase(cfg)
+		if err != nil {
+			base.UnmapMemory(mapped) //nolint:errcheck // returning the setup error
+			return nil, err
+		}
+		for _, run := range s.Pages {
+			copy(mapped[run.Offset:], run.Data)
+		}
+		mod, err := instantiateFromSnapshot(k, mapped, size)
+		if err != nil {
+			base.UnmapMemory(mapped) //nolint:errcheck // returning the instantiation error
+			return nil, err
+		}
+		k.mod = mod
+		k.mappedMem = mapped
+		k.mappedMemCleanup = runtime.AddCleanup(k, unmapKernelMemory, mapped)
+		finishRestore(k, k.mod.Memory, s)
+		return k, nil
+	}
+	if !errors.Is(err, errors.ErrUnsupported) {
+		return nil, fmt.Errorf("kernel: cannot make the guest's memory: %w", err)
 	}
 	k, err := New(cfg)
 	if err != nil {
@@ -298,8 +390,64 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 	for _, run := range s.Pages {
 		copy(mem[run.Offset:], run.Data)
 	}
+	finishRestore(k, mem, s)
+	return k, nil
+}
+
+// Reset stops prev and returns a fresh Kernel resumed from s, reusing
+// prev's guarded address-space reservation in place via MAP_FIXED and
+// reusing prev's cleaned function table (m.T0) when prev owns a CoW
+// mapping of the same size and s has PrepareCoW.
+// If cfg or s is invalid, prev is left untouched.
+func Reset(prev *Kernel, cfg Config, s *Snapshot) (*Kernel, error) {
+	if err := validateRestore(&cfg, s); err != nil {
+		return nil, err
+	}
+	mem, reuse := prev.stopAndTakeState()
+	cow := s.getCoW()
+	if mem != nil && cow != nil && uint64(len(mem)) == s.MemoryBytes {
+		return restoreOnMemory(cfg, s, cow, mem, reuse)
+	}
+	if mem != nil {
+		base.UnmapMemory(mem) //nolint:errcheck // discarding mismatched mapping before fresh Restore
+	}
+	return Restore(cfg, s)
+}
+
+func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte, reuse *base.Module) (*Kernel, error) {
+	if err := cow.mapAt(mem); err != nil {
+		base.UnmapMemory(mem) //nolint:errcheck // returning the map error
+		return nil, err
+	}
+	k, size, err := newKernelBase(cfg)
+	if err != nil {
+		base.UnmapMemory(mem) //nolint:errcheck // returning the setup error
+		return nil, err
+	}
+	var mod *base.Module
+	if reuse != nil && len(reuse.T0) > 0 {
+		mod = reuseModule(k, reuse, size)
+	} else {
+		mod, err = instantiateFromSnapshot(k, mem, size)
+		if err != nil {
+			base.UnmapMemory(mem) //nolint:errcheck // returning the instantiation error
+			return nil, err
+		}
+	}
+	k.mod = mod
+	k.mappedMem = mem
+	k.mappedMemCleanup = runtime.AddCleanup(k, unmapKernelMemory, mem)
+	finishRestore(k, k.mod.Memory, s)
+	return k, nil
+}
+
+func finishRestore(k *Kernel, mem []byte, s *Snapshot) {
 	// Interrupts raised for the saved kernel are gone with their host.
-	clear(mem[uint32(linuxwasm2go.WasmHostIrqs(k.mod)):][:4])
+	// Check before writing so a CoW restore does not fault a clean page.
+	irqOff := uint32(linuxwasm2go.WasmHostIrqs(k.mod))
+	if binary.LittleEndian.Uint32(mem[irqOff:]) != 0 {
+		clear(mem[irqOff:][:4])
+	}
 	if s.Vsock.Ready {
 		k.vsock.host.GuestReady(s.Vsock.GuestCID, s.Vsock.MaxPacket)
 	}
@@ -308,5 +456,4 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 		k.vclock.Store(s.MonotonicNs)
 	}
 	k.entry = linuxwasm2go.KwResume
-	return k, nil
 }
