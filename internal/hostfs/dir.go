@@ -300,6 +300,16 @@ func (d *Dir) SetAttr(path string, attr p9.SetAttr) error {
 		}
 		return nil
 	}
+	// Apply a mode that grants owner write before truncating so making a
+	// read-only file writable and resizing it in one request succeeds.
+	// A mode that removes write permission is applied after truncating
+	// so the open for writing still succeeds.
+	chmodBefore := attr.Mode != nil && *attr.Mode&0o200 != 0 && (attr.Size == nil || !fi.IsDir())
+	if chmodBefore {
+		if err := d.root.Chmod(name, fs.FileMode(*attr.Mode).Perm()); err != nil {
+			return err
+		}
+	}
 	if attr.Size != nil {
 		f, err := d.open(path, os.O_WRONLY, 0)
 		if err != nil {
@@ -309,7 +319,7 @@ func (d *Dir) SetAttr(path string, attr p9.SetAttr) error {
 			return err
 		}
 	}
-	if attr.Mode != nil {
+	if attr.Mode != nil && !chmodBefore {
 		if err := d.root.Chmod(name, fs.FileMode(*attr.Mode).Perm()); err != nil {
 			return err
 		}

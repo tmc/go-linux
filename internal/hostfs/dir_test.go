@@ -386,6 +386,42 @@ func TestDirSetAttr(t *testing.T) {
 	}
 }
 
+// Mode and size changes in one SetAttr call apply in an order that lets
+// both succeed: granting owner write happens before truncating, and
+// removing write permission happens after truncating.
+func TestDirSetAttrModeAndSize(t *testing.T) {
+	dir, root := openTestDir(t)
+	zero := uint64(0)
+
+	// Granting write permission and truncating a read-only file succeeds.
+	writeHostFile(t, root, "ro", "hello", 0o444)
+	writable := uint32(0o644)
+	if err := dir.SetAttr("/ro", p9.SetAttr{Mode: &writable, Size: &zero}); err != nil {
+		t.Fatalf("SetAttr(0644, 0) on 0444 file: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(root, "ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 0 || fi.Mode().Perm() != hostPerm(0o644) {
+		t.Errorf("ro after SetAttr: size %d, mode %04o; want size 0, mode %04o", fi.Size(), fi.Mode().Perm(), hostPerm(0o644))
+	}
+
+	// Removing write permission and truncating a writable file truncates first.
+	writeHostFile(t, root, "rw", "hello", 0o644)
+	readOnly := uint32(0o444)
+	if err := dir.SetAttr("/rw", p9.SetAttr{Mode: &readOnly, Size: &zero}); err != nil {
+		t.Fatalf("SetAttr(0444, 0) on 0644 file: %v", err)
+	}
+	fi, err = os.Stat(filepath.Join(root, "rw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 0 || fi.Mode().Perm() != hostPerm(0o444) {
+		t.Errorf("rw after SetAttr: size %d, mode %04o; want size 0, mode %04o", fi.Size(), fi.Mode().Perm(), hostPerm(0o444))
+	}
+}
+
 // TestDirOpensNoLinkAtTheEnd pins that an open of a name that is a
 // symbolic link refuses, as an open with O_NOFOLLOW does: the guest
 // resolves links itself and opens the file a link leads to by its own
