@@ -76,15 +76,18 @@ type Node struct {
 	// ("security.capability"). Those of a name space the format has no
 	// number for are left out of the image (XattrKept tells).
 	Xattrs map[string][]byte
+}
 
-	// What Finish works out: where the inode is, its number, the count
-	// of its names, and its content if that is made here (a directory's
-	// entries, a link's target).
+// nodeState is what Finish works out for one Node: where the inode is,
+// its number, the count of its names, its content if that is made here
+// (a directory's entries, a link's target), and for a directory its
+// parent (the root's is the root).
+type nodeState struct {
+	node            *Node
+	parent          *Node
 	nid, ino, links uint32
 	made            []byte
 	blocks          uint32
-	// parent is the directory a directory is in, the root's the root.
-	parent *Node
 }
 
 // Content is the content of a regular file, stored in an image.
@@ -278,35 +281,41 @@ func (b *Builder) Finish(root *Node, label string, built time.Time) (int64, erro
 	}
 	// The files in the order of their inodes: a directory, then what is
 	// in it. Each is counted once, however many names it has.
-	var nodes []*Node
+	var nodes []*nodeState
+	states := make(map[*Node]*nodeState)
 	var walk func(n, parent *Node) error
 	walk = func(n, parent *Node) error {
-		n.links++
-		if n.ino != 0 {
+		if s := states[n]; s != nil {
 			if n.Mode&ModeType == ModeDirectory {
 				return fmt.Errorf("%w: a directory with two names", ErrUnrepresentable)
 			}
+			s.links++
 			return nil
 		}
 		if err := validXattrs(n.Xattrs); err != nil {
 			return err
 		}
-		n.parent = parent
-		n.ino = uint32(len(nodes) + 1)
-		nodes = append(nodes, n)
+		s := &nodeState{
+			node:   n,
+			parent: parent,
+			ino:    uint32(len(nodes) + 1),
+			links:  1,
+		}
+		states[n] = s
+		nodes = append(nodes, s)
 		if n.Mode&ModeType != ModeDirectory {
 			return nil
 		}
 		// A directory has its own name, its "." and the ".." of each
 		// directory in it.
-		n.links++
+		s.links++
 		for _, name := range sortedNames(n.Entries) {
 			if err := validName(name); err != nil {
 				return err
 			}
 			child := n.Entries[name]
 			if child.Mode&ModeType == ModeDirectory {
-				n.links++
+				s.links++
 			}
 			if err := walk(child, n); err != nil {
 				return err
@@ -321,44 +330,46 @@ func (b *Builder) Finish(root *Node, label string, built time.Time) (int64, erro
 	// Where each inode goes. An inode and the content that lies with
 	// it stay within one block.
 	meta := int64(slotBytes) // slot 0 stays empty: no file has number 0
-	place := func(n *Node, size int64) {
-		need := inodeBytes + xattrBytes(n.Xattrs) + inlineSize(size, xattrBytes(n.Xattrs))
+	place := func(s *nodeState, size int64) {
+		xattrs := xattrBytes(s.node.Xattrs)
+		need := inodeBytes + xattrs + inlineSize(size, xattrs)
 		if meta%BlockSize+need > BlockSize {
 			meta = (meta + BlockSize - 1) &^ (BlockSize - 1)
 		}
-		n.nid = uint32(meta / slotBytes)
+		s.nid = uint32(meta / slotBytes)
 		meta = (meta + need + slotBytes - 1) &^ (slotBytes - 1)
 	}
-	for _, n := range nodes {
-		switch n.Mode & ModeType {
+	for _, s := range nodes {
+		switch s.node.Mode & ModeType {
 		case ModeDirectory:
-			place(n, directorySize(n))
+			place(s, directorySize(s.node))
 		case ModeSymlink:
-			place(n, int64(len(n.Target)))
+			place(s, int64(len(s.node.Target)))
 		case ModeRegular:
-			place(n, n.Content.size)
+			place(s, s.node.Content.size)
 		default:
-			place(n, 0)
+			place(s, 0)
 		}
 	}
-	if root.nid > 0xffff {
+	rootState := nodes[0]
+	if rootState.nid > 0xffff {
 		return 0, errors.New("erofs: the root's inode is out of the superblock's reach")
 	}
 
 	// The content made here, now that every file has its inode: the
 	// directories and the targets of links. Its whole blocks follow the
 	// files' in the data area.
-	for _, n := range nodes {
-		switch n.Mode & ModeType {
+	for _, s := range nodes {
+		switch s.node.Mode & ModeType {
 		case ModeDirectory:
-			n.made = directoryContent(n)
+			s.made = directoryContent(s, states)
 		case ModeSymlink:
-			n.made = []byte(n.Target)
+			s.made = []byte(s.node.Target)
 		default:
 			continue
 		}
-		whole := n.made[:int64(len(n.made))-inlineSize(int64(len(n.made)), xattrBytes(n.Xattrs))]
-		n.blocks = b.next
+		whole := s.made[:int64(len(s.made))-inlineSize(int64(len(s.made)), xattrBytes(s.node.Xattrs))]
+		s.blocks = b.next
 		if len(whole) > 0 {
 			if _, err := b.out.WriteAt(whole, int64(b.next)<<blockBits); err != nil {
 				return 0, fmt.Errorf("erofs: %w", err)
@@ -376,14 +387,15 @@ func (b *Builder) Finish(root *Node, label string, built time.Time) (int64, erro
 		w.Write(make([]byte, to-written)) //nolint:errcheck // see above
 		written = to
 	}
-	for _, n := range nodes {
-		pad(int64(n.nid) * slotBytes)
+	for _, s := range nodes {
+		n := s.node
+		pad(int64(s.nid) * slotBytes)
 		size, block, inline := int64(0), uint32(0), []byte(nil)
 		xattrs := xattrArea(n.Xattrs)
 		switch n.Mode & ModeType {
 		case ModeDirectory, ModeSymlink:
-			size, block = int64(len(n.made)), n.blocks
-			inline = n.made[size-inlineSize(size, int64(len(xattrs))):]
+			size, block = int64(len(s.made)), s.blocks
+			inline = s.made[size-inlineSize(size, int64(len(xattrs))):]
 		case ModeRegular:
 			size, block = n.Content.size, n.Content.block
 			inline = make([]byte, inlineSize(size, int64(len(xattrs))))
@@ -409,12 +421,12 @@ func (b *Builder) Finish(root *Node, label string, built time.Time) (int64, erro
 		le.PutUint16(inode[4:], uint16(n.Mode))
 		le.PutUint64(inode[8:], uint64(size))
 		le.PutUint32(inode[16:], block)
-		le.PutUint32(inode[20:], n.ino)
+		le.PutUint32(inode[20:], s.ino)
 		le.PutUint32(inode[24:], n.Uid)
 		le.PutUint32(inode[28:], n.Gid)
 		le.PutUint64(inode[32:], uint64(n.Mtime.Unix()))
 		le.PutUint32(inode[40:], uint32(n.Mtime.Nanosecond()))
-		le.PutUint32(inode[44:], n.links)
+		le.PutUint32(inode[44:], s.links)
 		w.Write(inode[:]) //nolint:errcheck // as above
 		w.Write(xattrs)   //nolint:errcheck // as above
 		w.Write(inline)   //nolint:errcheck // as above
@@ -433,7 +445,7 @@ func (b *Builder) Finish(root *Node, label string, built time.Time) (int64, erro
 	le := binary.LittleEndian
 	le.PutUint32(super[0:], superMagic)
 	super[12] = blockBits
-	le.PutUint16(super[14:], uint16(root.nid))
+	le.PutUint16(super[14:], uint16(rootState.nid))
 	le.PutUint64(super[16:], uint64(len(nodes)))
 	le.PutUint64(super[24:], uint64(built.Unix()))
 	le.PutUint32(super[32:], uint32(built.Nanosecond()))
@@ -526,24 +538,24 @@ func fileType(mode uint32) byte {
 // directoryContent is a directory's content: in each block a record for
 // every name (u64 inode, u16 where the name starts in the block, u8
 // type, u8 unused), then the names.
-func directoryContent(dir *Node) []byte {
+func directoryContent(dir *nodeState, states map[*Node]*nodeState) []byte {
 	var content []byte
-	for _, block := range directoryBlocks(directoryNames(dir)) {
+	for _, block := range directoryBlocks(directoryNames(dir.node)) {
 		// A block that is not the last is filled up to its size.
 		content = append(content, make([]byte, (BlockSize-len(content)%BlockSize)%BlockSize)...)
 		start := len(content)
 		nameAt := direntBytes * len(block)
 		content = append(content, make([]byte, nameAt)...)
 		for i, name := range block {
-			node := dir.Entries[name]
+			node := dir.node.Entries[name]
 			switch name {
 			case ".":
-				node = dir
+				node = dir.node
 			case "..":
 				node = dir.parent
 			}
 			record := content[start+direntBytes*i:]
-			binary.LittleEndian.PutUint64(record, uint64(node.nid))
+			binary.LittleEndian.PutUint64(record, uint64(states[node].nid))
 			binary.LittleEndian.PutUint16(record[8:], uint16(nameAt))
 			record[10] = fileType(node.Mode)
 			content = append(content, name...)

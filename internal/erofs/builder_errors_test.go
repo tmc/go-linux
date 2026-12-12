@@ -128,6 +128,107 @@ func TestFinishRefusesTreesTheFormatCannotHold(t *testing.T) {
 	}
 }
 
+// Finish leaves no state on the caller's nodes when it refuses a tree:
+// fixing the tree and calling Finish again produces the same image as a
+// fresh build of the fixed tree.
+func TestFinishCanBeRetriedAfterUnrepresentable(t *testing.T) {
+	payload := []byte("hello erofs")
+	buildFixed := func(t *testing.T) []byte {
+		t.Helper()
+		b, path := newBuilder(t)
+		stored, err := b.Content(bytes.NewReader(payload), int64(len(payload)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := &erofs.Node{Mode: erofs.ModeRegular | 0o644, Mtime: mtime, Content: stored}
+		sub := directory(map[string]*erofs.Node{"link": file})
+		sub.Mtime = mtime
+		root := directory(map[string]*erofs.Node{
+			"file": file,
+			"sub":  sub,
+		})
+		root.Mtime = mtime
+		size, err := b.Finish(root, "retry", mtime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img[:size]
+	}
+	want := buildFixed(t)
+
+	for name, breakAndFix := range map[string]struct {
+		breakTree func(root, file, sub *erofs.Node)
+		fixTree   func(root, file, sub *erofs.Node)
+	}{
+		"a bad entry name": {
+			breakTree: func(root, _, _ *erofs.Node) {
+				root.Entries["bad/name"] = directory(nil)
+			},
+			fixTree: func(root, _, _ *erofs.Node) {
+				delete(root.Entries, "bad/name")
+			},
+		},
+		"a bad extended attribute": {
+			breakTree: func(_, file, _ *erofs.Node) {
+				file.Xattrs = map[string][]byte{"user." + strings.Repeat("x", 256): nil}
+			},
+			fixTree: func(_, file, _ *erofs.Node) {
+				file.Xattrs = nil
+			},
+		},
+		"a directory with two names": {
+			breakTree: func(root, _, sub *erofs.Node) {
+				root.Entries["dup"] = sub
+			},
+			fixTree: func(root, _, _ *erofs.Node) {
+				delete(root.Entries, "dup")
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, path := newBuilder(t)
+			stored, err := b.Content(bytes.NewReader(payload), int64(len(payload)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := &erofs.Node{Mode: erofs.ModeRegular | 0o644, Mtime: mtime, Content: stored}
+			sub := directory(map[string]*erofs.Node{"link": file})
+			sub.Mtime = mtime
+			root := directory(map[string]*erofs.Node{
+				"file": file,
+				"sub":  sub,
+			})
+			root.Mtime = mtime
+
+			breakAndFix.breakTree(root, file, sub)
+			if _, err := b.Finish(root, "retry", mtime); !errors.Is(err, erofs.ErrUnrepresentable) {
+				t.Fatalf("first Finish = %v, want ErrUnrepresentable", err)
+			}
+
+			breakAndFix.fixTree(root, file, sub)
+			size, err := b.Finish(root, "retry", mtime)
+			if err != nil {
+				t.Fatalf("retry Finish = %v", err)
+			}
+			img, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			img = img[:size]
+			if gotSize, err := erofs.Size(bytes.NewReader(img)); err != nil || gotSize != size {
+				t.Fatalf("Size = (%d, %v), want (%d, nil)", gotSize, err, size)
+			}
+			if !bytes.Equal(img, want) {
+				t.Fatalf("retried image differs from fresh build (got %d bytes, want %d bytes)", len(img), len(want))
+			}
+		})
+	}
+}
+
 // An image that cannot be written fails Finish: the content of a large
 // directory in the data area, and the inodes behind it.
 func TestFinishReportsAnImageThatCannotBeWritten(t *testing.T) {
