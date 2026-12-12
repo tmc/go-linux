@@ -3,6 +3,7 @@ package vsock
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"sync"
@@ -382,4 +383,129 @@ func TestListenAcceptsTheGuestsConnection(t *testing.T) {
 		typ: typeStream, op: opRequest,
 	}, nil))
 	g.expect(opReset)
+}
+
+func TestConnRxRingWrapAround(t *testing.T) {
+	g := newGuest(t)
+	conn, req := g.dial(7, 100)
+	defer conn.Reset()
+
+	sendParts := func(payload []byte) {
+		head := encodePacket(header{
+			srcCID: testGuestCID, dstCID: HostCID,
+			srcPort: req.header.dstPort, dstPort: req.header.srcPort,
+			typ: typeStream, op: opReadWrite, bufAlloc: 100,
+			length: uint32(len(payload)),
+		}, nil)
+		// Pass disjoint header and payload slices to exercise HandlePacketParts.
+		binary.LittleEndian.PutUint32(head[24:], uint32(len(payload)))
+		g.host.HandlePacketParts(head[:HeaderSize], payload)
+	}
+
+	makePattern := func(n int, seed byte) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(i*17+int(seed)) ^ 0x5a
+		}
+		return b
+	}
+
+	// 1. Fill past half of rxRingMin (4096), then read 2000 bytes so rxHead advances.
+	part1 := makePattern(3000, 1)
+	sendParts(part1)
+	got1 := make([]byte, 2000)
+	if _, err := io.ReadFull(conn, got1); err != nil {
+		t.Fatalf("read part1 prefix: %v", err)
+	}
+	if !bytes.Equal(got1, part1[:2000]) {
+		t.Fatal("part1 prefix mismatch")
+	}
+
+	// 2. Push 2500 bytes: wraps around index 0 without growing past rxRingMin.
+	part2 := makePattern(2500, 2)
+	sendParts(part2)
+	conn.mu.Lock()
+	if len(conn.rx) != rxRingMin {
+		t.Fatalf("cap after wrapped push = %d, want %d", len(conn.rx), rxRingMin)
+	}
+	if conn.rxHead != 2000 || conn.rxLen != 3500 {
+		t.Fatalf("after wrapped push: head=%d len=%d, want 2000, 3500", conn.rxHead, conn.rxLen)
+	}
+	conn.mu.Unlock()
+
+	// 3. Push 3000 more bytes: forces growth while wrapped.
+	part3 := makePattern(3000, 3)
+	sendParts(part3)
+	conn.mu.Lock()
+	if len(conn.rx) != rxRingMin*2 {
+		t.Fatalf("cap after growth = %d, want %d", len(conn.rx), rxRingMin*2)
+	}
+	conn.mu.Unlock()
+
+	// 4. Drain everything and verify logical order and release.
+	var want []byte
+	want = append(want, part1[2000:]...)
+	want = append(want, part2...)
+	want = append(want, part3...)
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read remaining: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("wrapped ring bytes did not match expected data")
+	}
+	conn.mu.Lock()
+	if conn.rx != nil || conn.rxBP != nil || conn.rxLen != 0 || conn.rxHead != 0 {
+		t.Fatalf("after drain: rx=%v bp=%v len=%d head=%d, want nil/nil/0/0",
+			conn.rx != nil, conn.rxBP != nil, conn.rxLen, conn.rxHead)
+	}
+	conn.mu.Unlock()
+}
+
+func TestConnRxReleasedWhenDrained(t *testing.T) {
+	g := newGuest(t)
+	conn, req := g.dial(7, 100)
+	defer conn.Reset()
+
+	// Grow Conn.rx all the way to receiveWindow (256 KiB).
+	chunk := bytes.Repeat([]byte("a"), 32<<10)
+	for sent := 0; sent < receiveWindow; sent += len(chunk) {
+		g.send(req, opReadWrite, 0, 100, 0, chunk)
+	}
+	conn.mu.Lock()
+	if len(conn.rx) != receiveWindow || conn.rxLen != receiveWindow {
+		t.Fatalf("after burst: cap=%d len=%d, want %d, %d", len(conn.rx), conn.rxLen, receiveWindow, receiveWindow)
+	}
+	conn.mu.Unlock()
+
+	// Drain while keeping the connection open and idle.
+	buf := make([]byte, 32<<10)
+	for read := 0; read < receiveWindow; {
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("read after burst: %v", err)
+		}
+		read += n
+	}
+	conn.mu.Lock()
+	if conn.rx != nil || conn.rxBP != nil || conn.rxLen != 0 || conn.rxHead != 0 {
+		t.Fatalf("idle conn retained rx buffer: rx=%v bp=%v len=%d head=%d",
+			conn.rx != nil, conn.rxBP != nil, conn.rxLen, conn.rxHead)
+	}
+	conn.mu.Unlock()
+
+	// Subsequent traffic on the same idle connection still works and releases again.
+	g.send(req, opReadWrite, 0, 100, 0, []byte("keepalive"))
+	got := make([]byte, len("keepalive"))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read keepalive: %v", err)
+	}
+	if string(got) != "keepalive" {
+		t.Fatalf("got %q, want %q", got, "keepalive")
+	}
+	conn.mu.Lock()
+	if conn.rx != nil || conn.rxBP != nil {
+		t.Fatalf("conn retained rx buffer after second drain: rx=%v bp=%v", conn.rx != nil, conn.rxBP != nil)
+	}
+	conn.mu.Unlock()
 }

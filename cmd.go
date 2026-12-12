@@ -344,6 +344,13 @@ func (c *Cmd) copyFailed(err error) {
 	c.copyMu.Unlock()
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32<<10)
+		return &b
+	},
+}
+
 // copy moves one output stream to its writer until the stream ends, and
 // then closes pipe, the Cmd's own end of a pipe the stream goes to. A
 // writer that fails hangs the program up: its output has nowhere to go.
@@ -358,7 +365,9 @@ func (c *Cmd) copy(dst io.Writer, src io.Reader, pipe *io.PipeWriter) {
 		if pipe != nil {
 			defer pipe.Close() //nolint:errcheck // an io.PipeWriter's Close returns nil
 		}
-		buf := make([]byte, 32<<10)
+		bp := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bp)
+		buf := *bp
 		for {
 			n, readErr := src.Read(buf)
 			if n > 0 {
