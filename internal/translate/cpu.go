@@ -89,6 +89,8 @@ type CPU struct {
 
 	pc, nzcv uint64
 
+	ver verifier
+
 	stats Stats
 }
 
@@ -132,6 +134,14 @@ type codePage struct {
 // 2026-12-12-threshold); 8 and more slowed starting Python.
 const threshold = 4
 
+// publishThreshold is how many total entries a staged block accumulates before
+// forcing an early mprotect(RW->RX) publish; publishBatchBytes publishes all
+// staged blocks once that many bytes of translated code have accumulated.
+const (
+	publishThreshold  = 16
+	publishBatchBytes = 128 << 10
+)
+
 const entryBits = 13
 
 // pageSeed keys the hashes of code pages.
@@ -147,13 +157,14 @@ type fetchWalk struct {
 // hold no pointer and live in one slice (CPU.blocks), so that many of
 // them cost little memory and nothing to the garbage collector.
 type block struct {
-	pc     uint64
-	gen    uint64 // the flush generation it was checked in; dead: dropped
-	addr   uint32 // byte offset of its code in the arena
-	page   uint32 // linear page number of the code it translates
-	sites  uint32 // its accesses: CPU.sites[sites : sites+nsites]
-	n      uint8  // guest instructions; 0: kwemu runs the first
-	nsites uint8
+	pc         uint64
+	gen        uint64 // the flush generation it was checked in; dead: dropped
+	addr       uint32 // byte offset of its code in the arena
+	page       uint32 // linear page number of the code it translates
+	sites      uint32 // its accesses: CPU.sites[sites : sites+nsites]
+	n          uint8  // guest instructions; 0: kwemu runs the first
+	nsites     uint8
+	stagedHits uint16 // hits while staged in RW memory before publish
 }
 
 // New returns a CPU, or an error where translated code cannot run.
@@ -171,6 +182,19 @@ func New() (*CPU, error) {
 // Close gives back the memory of the translated code. The CPU must not
 // run again; its counters stay.
 func (c *CPU) Close() error { return c.arena.release() }
+
+// Reset clears per-run TLB, entry counters, cached walks, and stats while
+// keeping translated blocks in the code arena so a subsequent CoW Reset
+// revalidates unchanged 4 KiB code pages without remapping or recompiling.
+func (c *CPU) Reset() {
+	c.FlushAll()
+	c.mem = nil
+	c.base = 0
+	clear(c.entries[:])
+	c.pc = 0
+	c.nzcv = 0
+	c.stats = Stats{}
+}
 
 // Stats returns the counters.
 func (c *CPU) Stats() Stats { return c.stats }
@@ -690,6 +714,15 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	if known && c.blocks[id].gen == c.gen {
 		b := &c.blocks[id]
 		if b.n > 0 {
+			if !c.arena.isExecutable(c.code(b)) {
+				b.stagedHits++
+				if int(b.stagedHits) < publishThreshold {
+					return nil
+				}
+				if err := c.arena.publish(); err != nil {
+					panic(err)
+				}
+			}
 			c.stats.JumpMisses++
 		}
 		c.cache(b)
@@ -703,31 +736,52 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 		return nil
 	}
 	if known && uint64(c.blocks[id].page)<<12 == lin && c.unchanged(lin) {
+		b := &c.blocks[id]
+		if b.n > 0 && !c.arena.isExecutable(c.code(b)) {
+			b.stagedHits++
+			if int(b.stagedHits) < publishThreshold {
+				return nil
+			}
+			if err := c.arena.publish(); err != nil {
+				panic(err)
+			}
+		}
 		// The page is as it was translated: all its blocks mapped at
 		// this virtual page may run again.
 		for _, o := range c.vpages[pc>>12] {
-			if b := &c.blocks[o]; b.gen != c.gen && uint64(b.page)<<12 == lin {
+			if ob := &c.blocks[o]; ob.gen != c.gen && uint64(ob.page)<<12 == lin {
 				c.stats.Revalidated++
-				b.gen = c.gen
-				c.cache(b)
+				ob.gen = c.gen
+				c.cache(ob)
 			}
 		}
-		return &c.blocks[id]
+		return b
 	}
 	// unchanged may have dropped the page, and the record with it.
 	id, known = c.byPC.get(c.blocks, pc)
+	stageOnly := false
 	if !known {
 		// Translate code that has run before: count its entries.
+		// At threshold-2 we stage the block in the arena's writable page
+		// without calling mprotect(RX) yet, so sequential cold blocks batch
+		// into one page-level publish. When entries is already threshold-1
+		// (e.g. hot() in tests), we translate and publish immediately.
 		cnt := &c.entries[pcHash(pc)>>(64-entryBits)]
-		if int(*cnt) < threshold-1 {
+		switch {
+		case int(*cnt) < threshold-2:
 			*cnt++
 			return nil
+		case int(*cnt) == threshold-2:
+			*cnt = 0
+			stageOnly = true
+		default:
+			*cnt = 0
 		}
-		*cnt = 0
 	}
 	off := pc & 0xfff
 	n := min((pageSize-off)/4, maxBlock)
-	words := make([]uint32, n)
+	var wordsBuf [maxBlock]uint32
+	words := wordsBuf[:n]
 	for k := range words {
 		words[k] = c.le32(lin + off + 4*uint64(k))
 	}
@@ -743,7 +797,7 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	if t.n > 0 {
 		mark := len(c.links)
 		c.linkSlots(&t)
-		if err := verify(pc, t, len(c.links)/2); err != nil {
+		if err := c.ver.check(pc, t, len(c.links)/2); err != nil {
 			// A fault of the translator: kwemu runs the instruction.
 			c.stats.Refused++
 			c.links = c.links[:mark]
@@ -789,6 +843,19 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	c.vpages[pc>>12] = append(c.vpages[pc>>12], id)
 	c.byPC.set(c.blocks, id)
 	b := &c.blocks[id]
+	if stageOnly {
+		if c.arena.stagedBytes() >= publishBatchBytes {
+			if err := c.arena.publish(); err != nil {
+				panic(err)
+			}
+		}
+		return nil
+	}
+	if b.n > 0 && !c.arena.isExecutable(c.code(b)) {
+		if err := c.arena.publish(); err != nil {
+			panic(err)
+		}
+	}
 	c.cache(b)
 	return b
 }
@@ -799,7 +866,6 @@ func (c *CPU) linkSlots(t *translation) {
 	if len(t.links) == 0 {
 		return
 	}
-	t.words = append([]uint32(nil), t.words...)
 	unlinked := uint64(c.arena.stubs[stubUnlinked])
 	for _, l := range t.links {
 		slot := uint32(len(c.links) / 2)
@@ -871,9 +937,9 @@ func (c *CPU) unchanged(lin uint64) bool {
 	return true
 }
 
-// cache puts a block with code in the jump cache.
+// cache puts a block with code in the jump cache, once its page is executable.
 func (c *CPU) cache(b *block) {
-	if b.n == 0 {
+	if b.n == 0 || !c.arena.isExecutable(c.code(b)) {
 		return
 	}
 	i := jumpIndex(b.pc)

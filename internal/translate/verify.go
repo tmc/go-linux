@@ -50,8 +50,8 @@ import (
 // The stubs (stubs_unix_arm64.go) are not code of a block: they are made once, by
 // fixed code, and tested on their own.
 func verify(pc uint64, t translation, links int) error {
-	v := &verifier{pc: pc, t: t, words: t.words, links: links}
-	return v.run()
+	var v verifier
+	return v.check(pc, t, links)
 }
 
 // kind is what a general register holds.
@@ -184,16 +184,39 @@ func (r *regs) join(o *regs) bool {
 	return changed
 }
 
+type dfsFrame struct{ i, next int }
+
 type verifier struct {
-	links int // link slots there are (CPU.links)
-	pc    uint64
-	t     translation
-	words []uint32
-	stub  []int8  // per word: the stub a branch to a stub goes to, or -1
-	in    []regs  // the registers at each word, joined over its paths
-	has   []bool  // in holds some path's registers
-	succ  [][]int // where control goes after each word
-	edges []edge  // step's result, reused
+	links   int // link slots there are (CPU.links)
+	pc      uint64
+	t       translation
+	words   []uint32
+	stub    []int8     // per word: the stub a branch to a stub goes to, or -1
+	in      []regs     // the registers at each word, joined over its paths
+	has     []bool     // in holds some path's registers
+	succ    [][]int    // where control goes after each word
+	cycSucc [][]int    // succ without edges into word 0, reused by cycles
+	flat    []int      // backing storage for succ and cycSucc, reused
+	color   []uint8    // DFS colors, reused by cycles
+	stack   []dfsFrame // DFS stack, reused by cycles
+	work    []int      // worklist, reused by run
+	queued  []bool     // worklist membership, reused by run
+	edges   []edge     // step's result, reused
+}
+
+func growSlice[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
+}
+
+func (v *verifier) check(pc uint64, t translation, links int) error {
+	v.pc = pc
+	v.t = t
+	v.words = t.words
+	v.links = links
+	return v.run()
 }
 
 func (v *verifier) fail(i int, format string, args ...any) error {
@@ -217,7 +240,7 @@ func (v *verifier) run() error {
 	if n < 3 {
 		return v.fail(-1, "no prologue")
 	}
-	v.stub = make([]int8, n)
+	v.stub = growSlice(v.stub, n)
 	for i := range v.stub {
 		v.stub[i] = -1
 	}
@@ -237,19 +260,21 @@ func (v *verifier) run() error {
 		return err
 	}
 	// Forward data flow from word 0.
-	v.in = make([]regs, n)
-	v.has = make([]bool, n)
+	v.in = growSlice(v.in, n)
+	v.has = growSlice(v.has, n)
+	clear(v.has)
 	for k := range v.in[0].s {
 		v.in[0].s[k] = unknown
 	}
 	v.has[0] = true
-	work := []int{0}
-	queued := make([]bool, n)
-	queued[0] = true
-	for len(work) > 0 {
-		i := work[len(work)-1]
-		work = work[:len(work)-1]
-		queued[i] = false
+	v.work = append(v.work[:0], 0)
+	v.queued = growSlice(v.queued, n)
+	clear(v.queued)
+	v.queued[0] = true
+	for len(v.work) > 0 {
+		i := v.work[len(v.work)-1]
+		v.work = v.work[:len(v.work)-1]
+		v.queued[i] = false
 		outs, err := v.step(i, v.in[i])
 		if err != nil {
 			return err
@@ -264,9 +289,9 @@ func (v *verifier) run() error {
 			} else if !v.in[o.to].join(&o.r) {
 				continue
 			}
-			if !queued[o.to] {
-				queued[o.to] = true
-				work = append(work, o.to)
+			if !v.queued[o.to] {
+				v.queued[o.to] = true
+				v.work = append(v.work, o.to)
 			}
 		}
 	}
@@ -298,9 +323,11 @@ func (v *verifier) prologue() error {
 func (v *verifier) cycles() error {
 	n := len(v.words)
 	// A word has at most two successors: two words of flat each.
-	v.succ = make([][]int, n)
-	succ := make([][]int, n)
-	flat := make([]int, 4*n)
+	v.succ = growSlice(v.succ, n)
+	v.cycSucc = growSlice(v.cycSucc, n)
+	v.flat = growSlice(v.flat, 4*n)
+	succ := v.cycSucc
+	flat := v.flat
 	for i := range v.words {
 		ts, err := v.targets(i, flat[2*i:2*i:2*i+2])
 		if err != nil {
@@ -319,16 +346,17 @@ func (v *verifier) cycles() error {
 		grey
 		black
 	)
-	color := make([]uint8, n)
+	v.color = growSlice(v.color, n)
+	clear(v.color)
+	color := v.color
 	// An iterative depth-first search: a stack of (word, next successor).
-	type frame struct{ i, next int }
-	var stack []frame
+	stack := v.stack[:0]
 	for root := range n {
 		if color[root] != white {
 			continue
 		}
 		color[root] = grey
-		stack = append(stack[:0], frame{root, 0})
+		stack = append(stack[:0], dfsFrame{root, 0})
 		for len(stack) > 0 {
 			f := &stack[len(stack)-1]
 			if f.next == len(succ[f.i]) {
@@ -340,13 +368,15 @@ func (v *verifier) cycles() error {
 			f.next++
 			switch color[s] {
 			case grey:
+				v.stack = stack[:0]
 				return v.fail(f.i, "a cycle that does not pass the charge of the budget")
 			case white:
 				color[s] = grey
-				stack = append(stack, frame{s, 0})
+				stack = append(stack, dfsFrame{s, 0})
 			}
 		}
 	}
+	v.stack = stack[:0]
 	return nil
 }
 

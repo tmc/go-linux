@@ -17,38 +17,50 @@ func syncCode(start, end uintptr)
 // branch from a block to a stub must reach it (B: +-128 MiB).
 const arenaSize = 64 << 20
 
-// arena is the memory of translated code: the stubs, then blocks, one
-// after the other until it is full; then it starts over after the
-// stubs. Pages are writable only while the translator writes them.
+// arena is the memory of translated code: the stubs in the first host
+// page, then blocks in subsequent pages until it is full; then it starts
+// over after the stubs. Pages in [0, execEnd) are read-execute and never
+// made writable again until reset; pages in [execEnd, len(mem)) are
+// read-write staging pages for newly translated blocks, published to
+// read-execute in batches by publish.
 type arena struct {
-	mem   []byte
-	base  uintptr
-	used  int
-	stubs [numStubs]uintptr
-	entry uintptr
-	// start is where blocks begin, after the stubs.
+	mem     []byte
+	base    uintptr
+	page    int
+	used    int
+	execEnd int
+	stubs   [numStubs]uintptr
+	entry   uintptr
+	// start is where blocks begin, on the host page after the stubs.
 	start int
-	// fresh: code was written since translated code last ran.
+	// fresh: code was published since translated code last ran.
 	fresh bool
 }
 
 func newArena() (*arena, error) {
-	mem, err := syscall.Mmap(-1, 0, arenaSize, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	mem, err := syscall.Mmap(-1, 0, arenaSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
 	if err != nil {
 		return nil, fmt.Errorf("translate: reserving code memory: %w", err)
 	}
-	a := &arena{mem: mem, base: uintptr(unsafe.Pointer(unsafe.SliceData(mem)))}
+	page := syscall.Getpagesize()
+	a := &arena{mem: mem, base: uintptr(unsafe.Pointer(unsafe.SliceData(mem))), page: page}
 	stubs, entry, offs := stubCode()
-	if err := a.write(0, stubs); err != nil {
+	for i, w := range stubs {
+		binary.LittleEndian.PutUint32(a.mem[4*i:], w)
+	}
+	syncCode(a.base, a.base+uintptr(4*len(stubs)))
+	stubEnd := (4*len(stubs) + page - 1) &^ (page - 1)
+	if err := syscall.Mprotect(a.mem[:stubEnd], syscall.PROT_READ|syscall.PROT_EXEC); err != nil {
 		syscall.Munmap(mem) //nolint:errcheck // the error above is the one to report
-		return nil, err
+		return nil, fmt.Errorf("translate: making code executable: %w", err)
 	}
 	a.entry = a.base + uintptr(4*entry)
 	for i, o := range offs {
 		a.stubs[i] = a.base + uintptr(4*o)
 	}
-	a.start = align(4 * len(stubs))
+	a.start = stubEnd
 	a.used = a.start
+	a.execEnd = a.start
 	a.fresh = true
 	return a, nil
 }
@@ -58,48 +70,60 @@ func align(n int) int { return (n + 15) &^ 15 }
 // fits reports whether a translation of n words fits the arena.
 func (a *arena) fits(n int) bool { return a.used+4*n <= len(a.mem) }
 
-// place writes a translation and returns its address; false when the
-// arena is full.
+// isExecutable reports whether a block at addr is in a published RX page.
+func (a *arena) isExecutable(addr uintptr) bool { return int(addr-a.base) < a.execEnd }
+
+// stagedBytes reports how many bytes of translated code are staged in RW pages.
+func (a *arena) stagedBytes() int { return a.used - a.execEnd }
+
+// place writes a translation into the arena's writable staging pages and
+// returns its address; false when the arena is full. Callers must call
+// publish before executing the placed block.
 func (a *arena) place(t translation) (uintptr, bool, error) {
 	n := 4 * len(t.words)
 	if a.used+n > len(a.mem) {
 		return 0, false, nil
 	}
-	addr := a.base + uintptr(a.used)
-	words := append([]uint32(nil), t.words...)
+	off := a.used
+	addr := a.base + uintptr(off)
+	for i, w := range t.words {
+		binary.LittleEndian.PutUint32(a.mem[off+4*i:], w)
+	}
 	for _, r := range t.refs {
-		off := (int64(a.stubs[r.stub]) - int64(addr) - 4*int64(r.at)) / 4
-		words[r.at] = 0x14000000 | uint32(off)&0x3ffffff
+		rel := (int64(a.stubs[r.stub]) - int64(addr) - 4*int64(r.at)) / 4
+		binary.LittleEndian.PutUint32(a.mem[off+4*r.at:], 0x14000000|uint32(rel)&0x3ffffff)
 	}
-	if err := a.write(a.used, words); err != nil {
-		return 0, false, err
-	}
-	a.used = align(a.used + n)
+	a.used = align(off + n)
 	return addr, true, nil
 }
 
-// reset forgets every block: the next one goes after the stubs.
-func (a *arena) reset() { a.used = a.start }
-
-// write puts words at byte offset off, through a writable window over
-// the pages they cover.
-func (a *arena) write(off int, words []uint32) error {
-	page := syscall.Getpagesize()
-	lo := off &^ (page - 1)
-	hi := (off + 4*len(words) + page - 1) &^ (page - 1)
-	win := a.mem[lo:hi]
-	if err := syscall.Mprotect(win, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
-		return fmt.Errorf("translate: making code memory writable: %w", err)
+// publish flips all staged writable pages [execEnd, pageAlign(used)) to
+// read-execute and flushes the instruction cache over the written bytes.
+// Subsequent placements begin on the next fresh page so executable pages
+// are never flipped back to writable until reset.
+func (a *arena) publish() error {
+	if a.used == a.execEnd {
+		return nil
 	}
-	for i, w := range words {
-		binary.LittleEndian.PutUint32(a.mem[off+4*i:], w)
-	}
-	syncCode(a.base+uintptr(off), a.base+uintptr(off+4*len(words)))
-	if err := syscall.Mprotect(win, syscall.PROT_READ|syscall.PROT_EXEC); err != nil {
+	endPage := (a.used + a.page - 1) &^ (a.page - 1)
+	syncCode(a.base+uintptr(a.execEnd), a.base+uintptr(a.used))
+	if err := syscall.Mprotect(a.mem[a.execEnd:endPage], syscall.PROT_READ|syscall.PROT_EXEC); err != nil {
 		return fmt.Errorf("translate: making code executable: %w", err)
 	}
+	a.execEnd = endPage
+	a.used = endPage
 	a.fresh = true
 	return nil
+}
+
+// reset forgets every block: the next one goes after the stubs.
+func (a *arena) reset() {
+	if a.execEnd > a.start {
+		// Return executable block pages to RW for reuse.
+		syscall.Mprotect(a.mem[a.start:a.execEnd], syscall.PROT_READ|syscall.PROT_WRITE) //nolint:errcheck // arena is being recycled
+	}
+	a.used = a.start
+	a.execEnd = a.start
 }
 
 // run enters translated code at target.

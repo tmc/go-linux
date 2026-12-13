@@ -15,6 +15,12 @@ func newArena() (*arena, error) {
 
 func (a *arena) place(translation) (uintptr, bool, error) { return 0, false, nil }
 
+func (a *arena) publish() error { return nil }
+
+func (a *arena) isExecutable(uintptr) bool { return false }
+
+func (a *arena) stagedBytes() int { return 0 }
+
 func (a *arena) fits(int) bool { return false }
 
 func (a *arena) release() error { return nil }
