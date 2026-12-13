@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/goccy/go-linux/internal/translate"
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
 )
@@ -363,7 +364,7 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 	mapped, err := base.MapMemory(int(s.MemoryBytes))
 	if err == nil {
 		if cow != nil {
-			return restoreOnMemory(cfg, s, cow, mapped, nil)
+			return restoreOnMemory(cfg, s, cow, mapped, nil, nil)
 		}
 		k, size, err := newKernelBase(cfg)
 		if err != nil {
@@ -378,7 +379,7 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 			base.UnmapMemory(mapped) //nolint:errcheck // returning the instantiation error
 			return nil, err
 		}
-		if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+		if k.cpu, err = takeGuestCPU(k, mod, nil); err != nil {
 			base.UnmapMemory(mapped) //nolint:errcheck // returning the guest CPU setup error
 			return nil, err
 		}
@@ -425,10 +426,13 @@ func Reset(prev *Kernel, cfg Config, s *Snapshot) (*Kernel, error) {
 	if err := validateRestore(&cfg, s); err != nil {
 		return nil, err
 	}
-	mem, reuse := prev.stopAndTakeState()
+	mem, reuse, reuseTR := prev.stopAndTakeState()
 	cow := s.getCoW()
 	if mem != nil && cow != nil && uint64(len(mem)) == s.MemoryBytes {
-		return restoreOnMemory(cfg, s, cow, mem, reuse)
+		return restoreOnMemory(cfg, s, cow, mem, reuse, reuseTR)
+	}
+	if reuseTR != nil {
+		reuseTR.Close() //nolint:errcheck // discarding translator before fresh Restore
 	}
 	if mem != nil {
 		base.UnmapMemory(mem) //nolint:errcheck // discarding mismatched mapping before fresh Restore
@@ -436,13 +440,20 @@ func Reset(prev *Kernel, cfg Config, s *Snapshot) (*Kernel, error) {
 	return Restore(cfg, s)
 }
 
-func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte, reuse *base.Module) (*Kernel, error) {
+func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte, reuse *base.Module, reuseTR *translate.CPU) (*Kernel, error) {
+	closeReuse := func() {
+		if reuseTR != nil {
+			reuseTR.Close() //nolint:errcheck // returning setup error
+		}
+	}
 	if err := cow.mapAt(mem); err != nil {
+		closeReuse()
 		base.UnmapMemory(mem) //nolint:errcheck // returning the map error
 		return nil, err
 	}
 	k, size, err := newKernelBase(cfg)
 	if err != nil {
+		closeReuse()
 		base.UnmapMemory(mem) //nolint:errcheck // returning the setup error
 		return nil, err
 	}
@@ -452,11 +463,12 @@ func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte, reuse *
 	} else {
 		mod, err = instantiateFromSnapshot(k, mem, size)
 		if err != nil {
+			closeReuse()
 			base.UnmapMemory(mem) //nolint:errcheck // returning the instantiation error
 			return nil, err
 		}
 	}
-	if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+	if k.cpu, err = takeGuestCPU(k, mod, reuseTR); err != nil {
 		base.UnmapMemory(mem) //nolint:errcheck // returning the guest CPU setup error
 		return nil, err
 	}

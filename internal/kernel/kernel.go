@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/goccy/go-linux/internal/jit"
+	"github.com/goccy/go-linux/internal/translate"
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
 )
@@ -225,7 +226,7 @@ func New(cfg Config) (*Kernel, error) {
 		return nil, err
 	}
 	mod.MaxMem = size
-	if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+	if k.cpu, err = takeGuestCPU(k, mod, nil); err != nil {
 		return nil, err
 	}
 	if grow := (size - linuxwasm2go.InitialMemoryBytes) / pageSize; linuxwasm2go.GrowMemory(mod, int32(grow)) < 0 {
@@ -435,13 +436,14 @@ func (k *Kernel) Close() error {
 
 // stopAndTakeState stops the kernel like Close, cleans any JIT
 // wrappers out of mod.T0, and if it owns a base.MapMemory
-// reservation, detaches and returns both the mapping and the cleaned
-// base.Module so an in-place Reset can remap memory and reuse mod.T0
-// without reallocating the function table.
-func (k *Kernel) stopAndTakeState() ([]byte, *base.Module) {
+// reservation, detaches and returns the mapping, cleaned base.Module,
+// and BasicBlockJIT translator CPU so an in-place Reset can remap
+// memory and reuse mod.T0 and the translated code arena.
+func (k *Kernel) stopAndTakeState() ([]byte, *base.Module, *translate.CPU) {
 	k.exit(Result{Kind: ExitStopped})
 	var mem []byte
 	var mod *base.Module
+	var tr *translate.CPU
 	k.release.Do(func() {
 		if k.mod != nil {
 			k.mod.Interrupt()
@@ -451,19 +453,22 @@ func (k *Kernel) stopAndTakeState() ([]byte, *base.Module) {
 		k.tasks.running.Wait()
 		k.jit.release(k.mod)
 		k.sys.restore(k.mod)
-		k.cpu.release(k.mod)
 		if k.mappedMem != nil {
+			tr = k.cpu.detach(k.mod)
 			k.mappedMemCleanup.Stop()
 			k.mappedMemCleanup = runtime.Cleanup{}
 			mem = k.mappedMem
 			k.mappedMem = nil
 			mod = k.mod
-		} else if k.mod != nil {
-			linuxwasm2go.ReleaseMemory(k.mod)
+		} else {
+			k.cpu.release(k.mod)
+			if k.mod != nil {
+				linuxwasm2go.ReleaseMemory(k.mod)
+			}
 		}
 		k.mod = nil
 	})
-	return mem, mod
+	return mem, mod, tr
 }
 
 // Done is closed once the kernel has exited, panicked or was stopped.

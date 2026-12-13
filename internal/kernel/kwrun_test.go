@@ -50,11 +50,11 @@ func TestKWRunGoesThroughItsSlot(t *testing.T) {
 func TestTakeGuestCPURefusesAnotherEntry(t *testing.T) {
 	k := &Kernel{}
 	m := &base.Module{T0: make([]any, linuxwasm2go.KWFlushTLBRangeSlot+1)}
-	if _, err := takeGuestCPU(k, m); err == nil {
+	if _, err := takeGuestCPU(k, m, nil); err == nil {
 		t.Error("empty slots were taken")
 	}
 	m.T0 = m.T0[:linuxwasm2go.KWRunSlot]
-	if _, err := takeGuestCPU(k, m); err == nil {
+	if _, err := takeGuestCPU(k, m, nil); err == nil {
 		t.Error("a table without the slots was taken")
 	}
 }

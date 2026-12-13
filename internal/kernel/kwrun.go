@@ -51,25 +51,42 @@ func slotFunc[T any](m *base.Module, slot int, name string) (T, error) {
 }
 
 // takeGuestCPU puts the host's functions into the slots of m's table.
-func takeGuestCPU(k *Kernel, m *base.Module) (*guestCPU, error) {
+// If reuse is non-nil, takeGuestCPU takes ownership of it: when
+// k.cfg.BasicBlockJIT is set, reuse is reset and bound to avoid
+// reallocating the code arena; otherwise reuse is closed.
+func takeGuestCPU(k *Kernel, m *base.Module, reuse *translate.CPU) (*guestCPU, error) {
+	closeReuse := func() {
+		if reuse != nil {
+			reuse.Close() //nolint:errcheck // discarding unused translator arena
+		}
+	}
 	g := &guestCPU{k: k}
 	var err error
 	if g.run, err = slotFunc[kwRunFunc](m, linuxwasm2go.KWRunSlot, "kw_run"); err != nil {
+		closeReuse()
 		return nil, err
 	}
 	if g.setPgd, err = slotFunc[kwSetPgdFunc](m, linuxwasm2go.KWSetPgdSlot, "kw_set_pgd"); err != nil {
+		closeReuse()
 		return nil, err
 	}
 	if g.flushAll, err = slotFunc[kwFlushAllFunc](m, linuxwasm2go.KWFlushTLBAllSlot, "kw_flush_tlb_all"); err != nil {
+		closeReuse()
 		return nil, err
 	}
 	if g.flushRange, err = slotFunc[kwFlushRangeFunc](m, linuxwasm2go.KWFlushTLBRangeSlot, "kw_flush_tlb_range"); err != nil {
+		closeReuse()
 		return nil, err
 	}
 	if k.cfg.BasicBlockJIT {
-		if tr, err := translate.New(); err == nil {
+		if reuse != nil {
+			reuse.Reset()
+			g.tr = reuse
+		} else if tr, err := translate.New(); err == nil {
 			g.tr = tr
 		}
+	} else {
+		closeReuse()
 	}
 	if g.tr == nil {
 		// kwemu does it all.
@@ -95,18 +112,34 @@ func takeGuestCPU(k *Kernel, m *base.Module) (*guestCPU, error) {
 	return g, nil
 }
 
-// release restores the function table slots when m is non-nil and gives
-// back the translator's code memory, once no task runs.
-func (g *guestCPU) release(m *base.Module) {
-	if g == nil || g.tr == nil {
-		return
-	}
+func (g *guestCPU) restoreSlots(m *base.Module) {
 	if m != nil && len(m.T0) > linuxwasm2go.KWFlushTLBRangeSlot {
 		m.T0[linuxwasm2go.KWRunSlot] = g.run
 		m.T0[linuxwasm2go.KWSetPgdSlot] = g.setPgd
 		m.T0[linuxwasm2go.KWFlushTLBAllSlot] = g.flushAll
 		m.T0[linuxwasm2go.KWFlushTLBRangeSlot] = g.flushRange
 	}
+}
+
+// detach restores the function table slots when m is non-nil and returns
+// the translator CPU without closing its code arena, once no task runs.
+func (g *guestCPU) detach(m *base.Module) *translate.CPU {
+	if g == nil || g.tr == nil {
+		return nil
+	}
+	g.restoreSlots(m)
+	tr := g.tr
+	g.tr = nil
+	return tr
+}
+
+// release restores the function table slots when m is non-nil and gives
+// back the translator's code memory, once no task runs.
+func (g *guestCPU) release(m *base.Module) {
+	if g == nil || g.tr == nil {
+		return
+	}
+	g.restoreSlots(m)
 	g.tr.Close() //nolint:errcheck // an unmap that fails leaves address space, nothing to do about it
 }
 

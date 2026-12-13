@@ -9,6 +9,7 @@ import (
 
 	"github.com/goccy/go-linux/internal/jit"
 	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/goccy/go-linux/internal/translate"
 )
 
 func TestCoWSnapshotIsolationAndConcurrency(t *testing.T) {
@@ -261,5 +262,141 @@ func TestResetReusesT0CleansBlockHook(t *testing.T) {
 	}
 	if got := hook1.calls.Load(); got != afterStop {
 		t.Fatalf("hook1 called after Reset(Blocks=hook2): before=%d after=%d", afterStop, got)
+	}
+}
+
+func TestResetReusesBasicBlockJITArena(t *testing.T) {
+	if err := translate.Available(); err != nil {
+		if runtime.GOARCH == "arm64" && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			t.Fatalf("BasicBlockJIT unavailable on %s/%s: %v", runtime.GOOS, runtime.GOARCH, err)
+		}
+		t.Skip(err)
+	}
+
+	k := start(t, kernel.Config{})
+	root(t, k, "echo baseline > /tmp/base")
+	snap := snapshot(t, k)
+	if err := snap.PrepareCoW(); err != nil {
+		t.Fatalf("PrepareCoW: %v", err)
+	}
+
+	const workload = `i=0; s=0; while [ $i -lt 3000 ]; do s=$((s + i*i % 7)); i=$((i+1)); done; echo sum=$s`
+
+	// Baseline: cold Restore with BasicBlockJIT measures fresh translation count.
+	cold, err := kernel.Restore(kernel.Config{BasicBlockJIT: true}, snap)
+	if err != nil {
+		t.Fatalf("cold Restore: %v", err)
+	}
+	coldDone := make(chan struct{})
+	go func() {
+		defer close(coldDone)
+		if _, err := cold.Run(context.Background()); err != nil {
+			t.Errorf("cold.Run: %v", err)
+		}
+	}()
+	want := root(t, cold, workload)
+	if err := cold.Close(); err != nil {
+		t.Fatalf("cold.Close: %v", err)
+	}
+	<-coldDone
+	coldStats := cold.TranslateStats()
+	if coldStats.Translated == 0 || coldStats.Native == 0 || coldStats.Refused != 0 {
+		t.Fatalf("unexpected cold BasicBlockJIT stats: %+v", coldStats)
+	}
+
+	// Sub-phase 1: warm BasicBlockJIT -> CoW Reset -> BasicBlockJIT reuses arena
+	// and isolates mutated guest memory/code pages.
+	rk1, err := kernel.Restore(kernel.Config{BasicBlockJIT: true}, snap)
+	if err != nil {
+		t.Fatalf("rk1 Restore: %v", err)
+	}
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		if _, err := rk1.Run(context.Background()); err != nil {
+			t.Errorf("rk1.Run: %v", err)
+		}
+	}()
+	if got := root(t, rk1, workload); got != want {
+		t.Fatalf("rk1: got %q, want %q", got, want)
+	}
+	// Mutate guest state and execute a newly copied binary on fresh code pages.
+	root(t, rk1, "echo dirty > /tmp/base && echo secret > /tmp/secret && cp /bin/busybox /tmp/true && /tmp/true")
+
+	rk2, err := kernel.Reset(rk1, kernel.Config{BasicBlockJIT: true}, snap)
+	if err != nil {
+		t.Fatalf("Reset rk1->rk2: %v", err)
+	}
+	<-done1
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		if _, err := rk2.Run(context.Background()); err != nil {
+			t.Errorf("rk2.Run: %v", err)
+		}
+	}()
+	if got := root(t, rk2, "cat /tmp/base; test -e /tmp/secret && echo LEAK || echo CLEAN; test -e /tmp/true && echo BINLEAK || echo BINCLEAN"); got != "baseline\nCLEAN\nBINCLEAN\n" {
+		t.Fatalf("rk2 isolation check failed: got %q", got)
+	}
+	if got := root(t, rk2, workload); got != want {
+		t.Fatalf("rk2 workload: got %q, want %q", got, want)
+	}
+	if err := rk2.Close(); err != nil {
+		t.Fatalf("rk2.Close: %v", err)
+	}
+	<-done2
+	reusedStats := rk2.TranslateStats()
+	t.Logf("cold stats: %+v; reused stats: %+v", coldStats, reusedStats)
+	if reusedStats.Native == 0 || reusedStats.Revalidated == 0 || reusedStats.Refused != 0 {
+		t.Fatalf("unexpected reused BasicBlockJIT stats: %+v", reusedStats)
+	}
+	if reusedStats.Translated >= coldStats.Translated {
+		t.Fatalf("expected reused Reset to translate fewer blocks than cold Restore: reused=%d cold=%d",
+			reusedStats.Translated, coldStats.Translated)
+	}
+
+	// Sub-phase 2: BasicBlockJIT -> NoJIT -> BasicBlockJIT cleanly releases
+	// and recreates the translator CPU without leaks or stale kwslots.
+	sw1, err := kernel.Restore(kernel.Config{BasicBlockJIT: true}, snap)
+	if err != nil {
+		t.Fatalf("sw1 Restore: %v", err)
+	}
+	sw1Done := make(chan struct{})
+	go func() {
+		defer close(sw1Done)
+		if _, err := sw1.Run(context.Background()); err != nil {
+			t.Errorf("sw1.Run: %v", err)
+		}
+	}()
+	if got := root(t, sw1, workload); got != want {
+		t.Fatalf("sw1: got %q, want %q", got, want)
+	}
+
+	sw2 := resetAndRun(t, sw1, kernel.Config{BasicBlockJIT: false}, snap)
+	<-sw1Done
+	if got := root(t, sw2, workload); got != want {
+		t.Fatalf("sw2 (NoJIT): got %q, want %q", got, want)
+	}
+
+	sw3, err := kernel.Reset(sw2, kernel.Config{BasicBlockJIT: true}, snap)
+	if err != nil {
+		t.Fatalf("Reset sw2->sw3: %v", err)
+	}
+	sw3Done := make(chan struct{})
+	go func() {
+		defer close(sw3Done)
+		if _, err := sw3.Run(context.Background()); err != nil {
+			t.Errorf("sw3.Run: %v", err)
+		}
+	}()
+	if got := root(t, sw3, workload); got != want {
+		t.Fatalf("sw3 (BasicBlockJIT): got %q, want %q", got, want)
+	}
+	if err := sw3.Close(); err != nil {
+		t.Fatalf("sw3.Close: %v", err)
+	}
+	<-sw3Done
+	if st := sw3.TranslateStats(); st.Native == 0 || st.Refused != 0 {
+		t.Fatalf("sw3 stats after NoJIT->BasicBlockJIT: %+v", st)
 	}
 }
