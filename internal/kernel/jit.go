@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/goccy/go-linux/internal/jit"
+	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
 )
 
@@ -24,8 +25,13 @@ const (
 )
 
 // jitSlots is the size of kwemu's slot pool: the last entries of the
-// function table, stubs of the compiled functions' type.
+// function table kwemu was linked with, just before the guest CPU's slots
+// the bundle's builder appended, stubs of the compiled functions' type.
 const jitSlots = 1024
+
+// jitSlotsEnd is the index after kwemu's last slot: the size of the
+// table before the bundle's builder appended the guest CPU's slots.
+const jitSlotsEnd = linuxwasm2go.KWSlotsStart
 
 // jitFunc is the type of a compiled function in the kernel's table.
 type jitFunc = func(*base.Module, int64, int64, int64, int64) int64
@@ -223,11 +229,11 @@ func (h *jitHost) compile(m *base.Module, ptr, n int64, slot int32) int32 {
 	return 0
 }
 
-// slotUsable says whether slot is one of kwemu's: among the last
-// jitSlots entries of the table, holding a stub of the compiled
-// functions' type or code of ours.
+// slotUsable says whether slot is one of kwemu's: among the jitSlots
+// entries before jitSlotsEnd, holding a stub of the compiled functions'
+// type or code of ours.
 func (h *jitHost) slotUsable(m *base.Module, slot int32) bool {
-	if slot <= 0 || int(slot) >= len(m.T0) || int(slot) < len(m.T0)-jitSlots {
+	if slot <= 0 || int(slot) >= min(len(m.T0), jitSlotsEnd) || int(slot) < jitSlotsEnd-jitSlots {
 		return false
 	}
 	if _, ok := h.slots[slot]; ok {

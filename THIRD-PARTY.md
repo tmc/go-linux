@@ -7,7 +7,7 @@ MIT licensed ([LICENSE](LICENSE)).
 
 ## The kernel
 
-`github.com/goccy/linuxwasm2go` v0.1.0, the Go module go-linux requires,
+`github.com/goccy/linuxwasm2go` v0.2.0, the Go module go-linux requires,
 is the Linux kernel and initramfs that
 [unkernel](https://github.com/pithings/unkernel) builds for WebAssembly,
 translated into Go by [wasm2go](https://github.com/goccy/wasm2go). It is
@@ -42,7 +42,9 @@ Its complete source, at the revisions built:
   [8a09fc1](https://github.com/pithings/unkernel/tree/8a09fc177abc18a8b5b92dba0ddb2f1ee2a0ae2f)),
   whose asset `unkernel-up.wasm` (SHA-256
   `74d63419e054458a1a7934b220f74afa78958db161644be58e8f6fed4da418e9`) is
-  the kernel translated. Its tree has the kernel's patches
+  the kernel translated, once linux-wasm (below) has routed four of its
+  functions (`kw_run` and the TLB's) through entries of its function
+  table. Its tree has the kernel's patches
   (`kernel/patches/linux`), unkernel's own code, and how the kernel and
   its initramfs are built (`kernel/build.sh`, `guest/base/pins.sh`).
 - Linux at the stable commit
@@ -52,9 +54,9 @@ Its complete source, at the revisions built:
   [c3ef5d10](https://gitlab.alpinelinux.org/alpine/aports/-/tree/c3ef5d10e6ef6528852c51f0564963e2f8c1be19/main/busybox),
   the package's build of `1.37.0-r31`.
 - The translation: [linux-wasm](https://github.com/goccy/linux-wasm)
-  v0.1.0, which translates the asset above and attests its output, and
-  the module it publishes,
-  [linuxwasm2go](https://github.com/goccy/linuxwasm2go) v0.1.0.
+  v0.2.0, which rewrites the asset above (`cmd/kwslots`), translates it
+  and attests its output, and the module it publishes,
+  [linuxwasm2go](https://github.com/goccy/linuxwasm2go) v0.2.0.
 
 ## Go
 

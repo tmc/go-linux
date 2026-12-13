@@ -25,11 +25,11 @@ func jitModule(instrs ...byte) []byte {
 	return m
 }
 
-// jitSlotOf is a slot of kwemu's pool in k: one of the table's last
-// entries, holding a stub of the compiled functions' type.
+// jitSlotOf is a slot of kwemu's pool in k: one of the entries before
+// the guest CPU's slots, holding a stub of the compiled functions' type.
 func jitSlotOf(t testing.TB, k *Kernel) int32 {
 	t.Helper()
-	for slot := len(k.mod.T0) - 1; slot >= len(k.mod.T0)-jitSlots && slot > 0; slot-- {
+	for slot := jitSlotsEnd - 1; slot >= jitSlotsEnd-jitSlots && slot > 0; slot-- {
 		if _, ok := k.mod.T0[slot].(jitFunc); ok {
 			return int32(slot)
 		}
@@ -82,8 +82,9 @@ func TestJITCompilesOnlyWhatItCan(t *testing.T) {
 		{"a module too large", module, jit.MaxModuleBytes + 1, slot, 4},
 		{"slot 0", module, size, 0, 5},
 		{"a slot past the table", module, size, int32(len(k.mod.T0)), 6},
-		{"a slot before kwemu's", module, size, int32(len(k.mod.T0) - jitSlots - 1), 7},
-		{"bytes that are no module", int64(s.put([]byte("not a wasm module"))), 17, slot, 8},
+		{"a slot before kwemu's", module, size, int32(jitSlotsEnd - jitSlots - 1), 7},
+		{"the guest CPU's first slot", module, size, int32(jitSlotsEnd), 8},
+		{"bytes that are no module", int64(s.put([]byte("not a wasm module"))), 17, slot, 9},
 	} {
 		if got := h.compile(k.mod, c.ptr, c.n, c.slot); got != -1 || h.stats.Refused != c.wantStats {
 			t.Errorf("%s: %d, %d refusals; want a refusal", c.name, got, h.stats.Refused)
@@ -356,5 +357,26 @@ func BenchmarkJITBlockHook(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// kwemu's pool is the jitSlots entries just before the guest CPU's
+// slots: its first and last entries are usable, and those around it not.
+func TestJITSlotWindow(t *testing.T) {
+	nativeCode(t)
+	k := newKernel(t, Config{JIT: true})
+	h := k.jit
+	for _, c := range []struct {
+		slot int
+		want bool
+	}{
+		{jitSlotsEnd - jitSlots, true},
+		{jitSlotsEnd - 1, true},
+		{jitSlotsEnd - jitSlots - 1, false},
+		{jitSlotsEnd, false},
+	} {
+		if got := h.slotUsable(k.mod, int32(c.slot)); got != c.want {
+			t.Errorf("slot %d (pool %d to %d): usable %v, want %v", c.slot, jitSlotsEnd-jitSlots, jitSlotsEnd-1, got, c.want)
+		}
 	}
 }

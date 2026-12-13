@@ -8,7 +8,7 @@ import (
 )
 
 // guestBenchmarks are the scripts of BenchmarkGuest and
-// BenchmarkGuestJIT, each run by one Exec of the base system's shell:
+// the JIT benchmarks, each run by one Exec of the base system's shell:
 // loop is the shell counting, which is the emulated processor alone;
 // clock reads the time in a loop, which is a system call each; spawn
 // starts a program in a loop; file writes and reads a file of the
@@ -23,17 +23,22 @@ var guestBenchmarks = []struct{ name, script string }{
 }
 
 // BenchmarkGuest measures the guest's own speed on its interpreter.
-func BenchmarkGuest(b *testing.B) { benchmarkGuest(b, false) }
+func BenchmarkGuest(b *testing.B) { benchmarkGuest(b, linux.NoJIT) }
 
-// BenchmarkGuestJIT measures it with the guest CPU's JIT compiling hot
-// code to native code (where the JIT runs; elsewhere it is skipped).
-func BenchmarkGuestJIT(b *testing.B) { benchmarkGuest(b, true) }
+// BenchmarkGuestRegionJIT measures it with RegionJIT compiling regions
+// of hot code to native code (where it runs; elsewhere it is skipped).
+func BenchmarkGuestRegionJIT(b *testing.B) { benchmarkGuest(b, linux.RegionJIT) }
 
-func benchmarkGuest(b *testing.B, withJIT bool) {
-	if withJIT {
-		nativeCode(b)
+// BenchmarkGuestBasicBlockJIT measures it with BasicBlockJIT
+// translating each basic block to native code (where it runs; elsewhere
+// it is skipped).
+func BenchmarkGuestBasicBlockJIT(b *testing.B) { benchmarkGuest(b, linux.BasicBlockJIT) }
+
+func benchmarkGuest(b *testing.B, kind linux.JIT) {
+	if kind != linux.NoJIT {
+		nativeCode(b, kind)
 	}
-	vm, err := linux.New(linux.Config{CPU: linux.CPUConfig{JIT: withJIT}})
+	vm, err := linux.New(linux.Config{CPU: linux.CPUConfig{JIT: kind}})
 	if err != nil {
 		b.Fatal(err)
 	}

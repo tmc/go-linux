@@ -54,7 +54,7 @@ func TestResetWithVariesMountsAndCPU(t *testing.T) {
 	m := restore(t, snap, linux.Config{
 		Mounts:  []linux.Mount{{Path: "/work", FS: mountA, ReadOnly: true}},
 		Process: linux.ProcessConfig{Env: []string{"MODE=first"}},
-		CPU:     linux.CPUConfig{JIT: false},
+		CPU:     linux.CPUConfig{JIT: linux.NoJIT},
 	})
 	if got := output(t, m, "cat /tmp/base /work/id"); got != "baseline\nmount-A\n" {
 		t.Fatalf("initial restore saw %q", got)
@@ -65,11 +65,11 @@ func TestResetWithVariesMountsAndCPU(t *testing.T) {
 	}
 	output(t, m, "echo dirty > /tmp/base && echo leak > /tmp/secret")
 
-	// ResetWith new Mounts, CPU.JIT: true, and Process.Env.
+	// ResetWith new Mounts, CPU.JIT:      linux.RegionJIT, and Process.Env.
 	if err := m.ResetWith(snap, linux.Config{
 		Mounts:  []linux.Mount{{Path: "/work", FS: mountB, ReadOnly: true}},
 		Process: linux.ProcessConfig{Env: []string{"MODE=second"}},
-		CPU:     linux.CPUConfig{JIT: true},
+		CPU:     linux.CPUConfig{JIT: linux.RegionJIT},
 	}); err != nil {
 		t.Fatalf("ResetWith mountB: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestResetWithVariesMountsAndCPU(t *testing.T) {
 	// ResetWith no Mounts and CPU.JIT: false.
 	if err := m.ResetWith(snap, linux.Config{
 		Process: linux.ProcessConfig{Env: []string{"MODE=third"}},
-		CPU:     linux.CPUConfig{JIT: false},
+		CPU:     linux.CPUConfig{JIT: linux.NoJIT},
 	}); err != nil {
 		t.Fatalf("ResetWith no mounts: %v", err)
 	}
@@ -294,7 +294,7 @@ func TestResetWithPreservesT0ReuseAndJITCleanup(t *testing.T) {
 	const workload = `i=0; s=0; while [ $i -lt 2000 ]; do s=$((s + i*i % 7)); i=$((i+1)); done; echo sum=$s`
 
 	m := restore(t, snap, linux.Config{
-		CPU:    linux.CPUConfig{JIT: true},
+		CPU:    linux.CPUConfig{JIT: linux.RegionJIT},
 		Mounts: []linux.Mount{{Path: "/work", FS: fstest.MapFS{"v": {Data: []byte("jit1\n")}}, ReadOnly: true}},
 	})
 	want := output(t, m, workload)
@@ -305,7 +305,7 @@ func TestResetWithPreservesT0ReuseAndJITCleanup(t *testing.T) {
 	// Switch to JIT: false with a different mount — dirty JIT slots in m.T0
 	// must be cleaned before reuse.
 	if err := m.ResetWith(snap, linux.Config{
-		CPU:    linux.CPUConfig{JIT: false},
+		CPU:    linux.CPUConfig{JIT: linux.NoJIT},
 		Mounts: []linux.Mount{{Path: "/work", FS: fstest.MapFS{"v": {Data: []byte("interp\n")}}, ReadOnly: true}},
 	}); err != nil {
 		t.Fatalf("ResetWith JIT=false: %v", err)
@@ -319,7 +319,7 @@ func TestResetWithPreservesT0ReuseAndJITCleanup(t *testing.T) {
 
 	// Switch back to JIT: true with a third mount.
 	if err := m.ResetWith(snap, linux.Config{
-		CPU:    linux.CPUConfig{JIT: true},
+		CPU:    linux.CPUConfig{JIT: linux.RegionJIT},
 		Mounts: []linux.Mount{{Path: "/work", FS: fstest.MapFS{"v": {Data: []byte("jit2\n")}}, ReadOnly: true}},
 	}); err != nil {
 		t.Fatalf("ResetWith JIT=true: %v", err)
@@ -416,7 +416,7 @@ func TestResetWithVariesSeedSyscallsBlocksStepLimitAndMounts(t *testing.T) {
 	blk1 := &resetBlockCounter{}
 	cfg1 := linux.Config{
 		CPU: linux.CPUConfig{
-			JIT:      true,
+			JIT:      linux.RegionJIT,
 			JITCache: cache,
 			Syscalls: sys1,
 			Blocks:   blk1,
@@ -442,7 +442,7 @@ func TestResetWithVariesSeedSyscallsBlocksStepLimitAndMounts(t *testing.T) {
 	blk2 := &resetBlockCounter{}
 	cfg2 := linux.Config{
 		CPU: linux.CPUConfig{
-			JIT:      true,
+			JIT:      linux.RegionJIT,
 			JITCache: cache,
 			Syscalls: sys2,
 			Blocks:   blk2,

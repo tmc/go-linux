@@ -34,11 +34,13 @@ are ordinary Linux programs for arm64.
   program, 50 ms on an OCI image; a snapshot of a running machine
   restores in 2 to 3 ms, and a PostgreSQL restored from one takes
   connections 46 ms later.
-- **JIT.** An opt-in JIT compiles the guest's hot code to native code on
-  arm64 hosts (a shell loop 2.1 times as fast, `sha256sum` 6 times), and
-  proves each
-  compiled function on its machine code to keep its memory accesses in
-  the guest's memory and its branches in its code before it runs.
+- **JIT.** Two opt-in JITs compile the guest's code to native code on
+  arm64 hosts: `BasicBlockJIT` translates each basic block once it has
+  run a few times (a shell loop 12.8 times as fast, `sha256sum` 12
+  times), and `RegionJIT` compiles regions of hot code through
+  WebAssembly (2.1 and 6 times). Both prove each piece of code they
+  make on its machine code, to keep its memory accesses in the guest's
+  memory and its branches in its code, before it runs.
 - **Docker compatible.** OCI images from any registry or from `docker
   save`, a docker-like API in Go, a `golinux run` command, and the Docker
   Engine API served in your own process, so the `docker` command and
@@ -299,7 +301,7 @@ itself. Each field gives it one thing:
 | `Programs` | Go functions of the host that run as processes of the guest |
 | `Process` | the environment, working directory and user of its programs |
 | `Limits` | memory, a time limit and an output limit for `Exec`, the number of host programs at once |
-| `CPU` | `JIT`: the guest's hot code compiled to native code (off by default; arm64 Linux and macOS) |
+| `CPU` | `JIT`: how the guest's code is compiled to native code: `NoJIT` (the default), `RegionJIT` or `BasicBlockJIT` (arm64 Linux and macOS) |
 | `System` | how the guest's system boots: `RandomizeAddresses`, the processes' address space layout randomization (off by default) |
 
 `Mounts`, `Network` and `Programs` are the only ways a machine reaches
@@ -380,13 +382,36 @@ The guest's processor is emulated: a Perl program of the guest took 7
 to 38 times as long as the same program run by the host through a
 `Program`.
 
-With `Config.CPU.JIT`, the emulated processor's hot code is compiled to
-native code: a shell loop ran 2.1 times as fast, `sort` 1.7 times and
-`sha256sum` 6 times. It is off by default, since it maps executable
-memory into the process and compiles code the guest chooses; each
-compiled function is proved on its machine code to keep its memory
-accesses inside the guest's memory and its branches inside its code
-before it runs.
+`Config.CPU.JIT` compiles the guest's code to native code. Both JITs
+are off by default, since they map executable memory into the process
+and compile code the guest chooses.
+
+- `BasicBlockJIT` translates each basic block of the guest's code
+  (straight-line code up to a branch) once it has run four times; the
+  guest's processor is arm64 like the host's, so most instructions are
+  copied, with their memory accesses checked against the guest's page
+  tables, and branches within a page are linked block to block. A shell
+  loop ran 12.8 times as fast, `sort` 4.1 times, `sha256sum` 12 times,
+  starting a program 1.4 times, and writing and reading a 32 MiB file
+  1.1 times (after its first runs, which translate). Floating-point and
+  vector arithmetic and atomics are still interpreted. Each translation
+  is proved on its machine code before it runs: every memory access goes
+  through a check of the guest's page tables with the right permission,
+  every branch stays in the block or goes to the runtime's entry points,
+  and every loop charges the instruction budget. As with `RegionJIT`, a
+  load or store stays inside the guest's memory even while the processor
+  speculates past a mispredicted check (Spectre variant 1): it adds its
+  offset within a page to the host address of a page of the guest's
+  memory (or of the unmapped page at address 0), reaching at most the few
+  bytes just past it. Mispredicted branch targets (variant 2) are left to
+  the processor's and the operating system's defenses.
+- `RegionJIT` compiles regions of hot code: once a block has run 2^17
+  instructions, the emulator compiles it with the hot blocks it branches
+  to into WebAssembly, which the host compiles to native code. A shell
+  loop ran 2.1 times as fast, `sort` 1.7 times and `sha256sum` 6 times.
+  Each compiled function is proved on its machine code to keep its
+  memory accesses inside the guest's memory and its branches inside its
+  code before it runs.
 
 ## Requirements
 

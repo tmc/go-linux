@@ -378,8 +378,13 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 			base.UnmapMemory(mapped) //nolint:errcheck // returning the instantiation error
 			return nil, err
 		}
+		if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+			base.UnmapMemory(mapped) //nolint:errcheck // returning the guest CPU setup error
+			return nil, err
+		}
 		if cfg.Syscalls != nil {
 			if k.sys, err = installSyscallHook(mod, cfg.Syscalls); err != nil {
+				k.cpu.release(mod)
 				base.UnmapMemory(mapped) //nolint:errcheck // returning the hook error
 				return nil, err
 			}
@@ -451,8 +456,13 @@ func restoreOnMemory(cfg Config, s *Snapshot, cow *cowImage, mem []byte, reuse *
 			return nil, err
 		}
 	}
+	if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+		base.UnmapMemory(mem) //nolint:errcheck // returning the guest CPU setup error
+		return nil, err
+	}
 	if cfg.Syscalls != nil {
 		if k.sys, err = installSyscallHook(mod, cfg.Syscalls); err != nil {
+			k.cpu.release(mod)
 			base.UnmapMemory(mem) //nolint:errcheck // returning the hook error
 			return nil, err
 		}

@@ -130,19 +130,10 @@ type SystemConfig struct {
 
 // CPUConfig is how the guest's emulated processor runs.
 type CPUConfig struct {
-	// JIT lets the processor compile the guest's hot code to native
-	// code of the host, which runs CPU-bound programs about 1.7 to 6
-	// times as fast. It is off by default: it maps executable memory into this
-	// process, and the compiler it runs takes code the guest chooses.
-	// Every compiled function is proved safe on its machine code before
-	// it runs (each memory access within the guest's memory, each
-	// branch within the code, only the instructions the compiler emits,
-	// and a return to Go within a bounded time), and the processor
-	// interprets what is refused. It takes effect on arm64 Linux and
-	// macOS, in a process that may map memory executable; elsewhere the
-	// processor stays on its interpreter.
-	JIT bool
-	// JITCache, if non-nil and JIT is enabled, shares compiled native
+	// JIT is how the guest's code is compiled to native code of the
+	// host, if at all. The zero value, NoJIT, interprets it.
+	JIT JIT
+	// JITCache, if non-nil and JIT is RegionJIT, shares compiled native
 	// code across machines (including Restore and Reset) so hot guest
 	// blocks are compiled once per cache instead of per machine.
 	JITCache *JITCache
@@ -152,11 +143,70 @@ type CPUConfig struct {
 	// A machine restored from a snapshot uses the Syscalls hook in
 	// Restore's Config, not the one from when the snapshot was taken.
 	Syscalls SyscallHook
-	// Blocks, if non-nil and JIT is enabled, is called before each
+	// Blocks, if non-nil and JIT is RegionJIT, is called before each
 	// JIT-compiled block runs. Nil incurs zero overhead. Only hot
 	// JIT-compiled blocks are observed; cold interpreted blocks and
 	// platforms without the JIT are not reported.
 	Blocks BlockHook
+}
+
+// JIT is a way of compiling the guest's code to native code of the
+// host while it runs. Either maps executable memory into this process,
+// and compiles code the guest chooses. Either takes effect on arm64
+// Linux and macOS, in a process that may map memory executable;
+// elsewhere the processor stays on its interpreter.
+type JIT int
+
+const (
+	// NoJIT runs the guest's code on the processor's interpreter alone,
+	// with no executable memory.
+	NoJIT JIT = iota
+	// RegionJIT compiles regions of hot code: once a block of the
+	// guest's code (up to 64 instructions) has run 2^17 instructions,
+	// the processor compiles it to WebAssembly together with the hot
+	// blocks it branches to (up to 16 blocks, a region), and the host
+	// compiles that to native code; the rest is interpreted. CPU-bound
+	// programs run about 1.7 to 6 times as fast. Every compiled function
+	// is proved safe on its machine code before it runs (each memory
+	// access within the guest's memory, each branch within the code,
+	// only the instructions the compiler emits, and a return to Go
+	// within a bounded time), and the processor interprets what is
+	// refused.
+	RegionJIT
+	// BasicBlockJIT translates each basic block of the guest's code
+	// (straight-line code up to a branch) to native code once it has run
+	// four times, and runs the guest's code from those translations; the
+	// processor interprets code that has run less, and the instructions
+	// the translator leaves to it (floating-point and vector arithmetic,
+	// atomics). The guest's processor is arm64 too: most instructions are
+	// copied, with their memory accesses checked against the guest's page
+	// tables, and branches within a page go from block to block. CPU-bound
+	// programs run about 4 to 13 times as fast, and starting one about 1.4
+	// times. Every translation is proved safe on its machine code before
+	// it runs (each memory access through a check of the guest's page
+	// tables with the right permission, each branch within the block or
+	// to the runtime's entry points, and a return to Go within a bounded
+	// time), and the processor interprets what is refused. As
+	// RegionJIT's code does, it keeps a load or store inside the guest's
+	// memory even while the processor speculates past a mispredicted
+	// check (Spectre variant 1): it adds its offset within a page to the
+	// host address of a page of the guest's memory (or of the unmapped
+	// page at address 0), reaching at most the few bytes just past it. Mispredicted branch targets (variant 2) are
+	// left to the processor's and the operating system's defenses.
+	BasicBlockJIT
+)
+
+// String returns the name of the constant.
+func (j JIT) String() string {
+	switch j {
+	case NoJIT:
+		return "NoJIT"
+	case RegionJIT:
+		return "RegionJIT"
+	case BasicBlockJIT:
+		return "BasicBlockJIT"
+	}
+	return fmt.Sprintf("JIT(%d)", int(j))
 }
 
 // NetworkConfig is the network access of a machine: allow rules and
@@ -404,10 +454,16 @@ func hostEgress(access *netrule.Access, hooks egress.Hooks) netstack.Backend {
 // the machine's network given: egress makes, from the Config's rules,
 // what carries the guest's traffic.
 func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egress.Hooks) netstack.Backend) (*Machine, error) {
+	switch config.CPU.JIT {
+	case NoJIT, RegionJIT, BasicBlockJIT:
+	default:
+		return nil, fmt.Errorf("linux: unknown CPUConfig.JIT %v", config.CPU.JIT)
+	}
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
 		StepLimit:          config.Limits.StepLimit,
-		JIT:                config.CPU.JIT,
+		JIT:                config.CPU.JIT == RegionJIT,
+		BasicBlockJIT:      config.CPU.JIT == BasicBlockJIT,
 		Syscalls:           config.CPU.Syscalls,
 		Blocks:             config.CPU.Blocks,
 		RandomizeAddresses: config.System.RandomizeAddresses,

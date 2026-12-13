@@ -234,10 +234,16 @@ func (vm *Machine) ResetWith(s *Snapshot, config Config) error {
 	if err := validateResetDisks(vm.config.Disks, config.Disks); err != nil {
 		return err
 	}
+	switch config.CPU.JIT {
+	case NoJIT, RegionJIT, BasicBlockJIT:
+	default:
+		return fmt.Errorf("linux: unknown CPUConfig.JIT %v", config.CPU.JIT)
+	}
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
 		StepLimit:          config.Limits.StepLimit,
-		JIT:                config.CPU.JIT,
+		JIT:                config.CPU.JIT == RegionJIT,
+		BasicBlockJIT:      config.CPU.JIT == BasicBlockJIT,
 		Syscalls:           config.CPU.Syscalls,
 		Blocks:             config.CPU.Blocks,
 		RandomizeAddresses: config.System.RandomizeAddresses,

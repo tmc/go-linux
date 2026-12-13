@@ -242,9 +242,13 @@ func bootHooked(t testing.TB, hook linux.SyscallHook, jit bool) *linux.Machine {
 	if err != nil {
 		t.Fatal(err)
 	}
+	jitMode := linux.NoJIT
+	if jit {
+		jitMode = linux.RegionJIT
+	}
 	vm, err := linux.New(linux.Config{
 		Limits: linux.Limits{MemoryBytes: 256 << 20},
-		CPU:    linux.CPUConfig{JIT: jit, Syscalls: hook},
+		CPU:    linux.CPUConfig{JIT: jitMode, Syscalls: hook},
 		Mounts: []linux.Mount{{Path: "/hb", FS: hd}},
 	})
 	if err != nil {
@@ -715,7 +719,7 @@ func TestSyscallHook(t *testing.T) {
 	// CPUConfig must remain comparable.
 	_ = linux.CPUConfig{} == linux.CPUConfig{}
 
-	for _, jit := range []bool{false, true} {
+	for _, jit := range []linux.JIT{linux.NoJIT, linux.RegionJIT, linux.BasicBlockJIT} {
 		t.Run(fmt.Sprintf("jit=%v", jit), func(t *testing.T) {
 			r := newRecorder()
 			hook := &taskCaptureHook{inner: r}

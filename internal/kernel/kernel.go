@@ -50,10 +50,17 @@ type Config struct {
 	// is given the function that queues an Ethernet frame for the
 	// guest. Nil leaves the guest without a network device.
 	Network func(deliver func(frame []byte)) Network
-	// JIT lets the guest CPU compile its hot code to native code (see
-	// jit.go). It takes effect only where package jit runs: arm64 on
-	// Linux and macOS, in a process that may map memory executable.
+	// JIT lets the guest CPU compile regions of its hot code to native
+	// code (see jit.go). It takes effect only where package jit runs:
+	// arm64 on Linux and macOS, in a process that may map memory
+	// executable.
 	JIT bool
+	// BasicBlockJIT runs the guest's code translated, a basic block at
+	// a time, to host code (package translate, kwrun.go) in place of
+	// kwemu's interpreter; kwemu's own JIT then sees no hot code. It
+	// takes effect only where package translate runs: arm64 on Linux
+	// and macOS.
+	BasicBlockJIT bool
 	// JITCache, if non-nil and JIT is enabled, shares compiled native
 	// code across kernel instances.
 	JITCache *jit.Cache
@@ -198,6 +205,9 @@ type Kernel struct {
 
 	inputMu sync.Mutex
 	input   []byte
+
+	// cpu is the host's side of the guest CPU (kwrun.go).
+	cpu *guestCPU
 }
 
 // New instantiates the kernel without running it.
@@ -215,7 +225,11 @@ func New(cfg Config) (*Kernel, error) {
 		return nil, err
 	}
 	mod.MaxMem = size
+	if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+		return nil, err
+	}
 	if grow := (size - linuxwasm2go.InitialMemoryBytes) / pageSize; linuxwasm2go.GrowMemory(mod, int32(grow)) < 0 {
+		k.cpu.release(mod)
 		return nil, fmt.Errorf("kernel: cannot give the guest %d bytes of memory", size)
 	}
 	if cfg.StepLimit > 0 {
@@ -396,6 +410,7 @@ func (k *Kernel) Close() error {
 		k.tasks.running.Wait()
 		k.jit.release(k.mod)
 		k.sys.restore(k.mod)
+		k.cpu.release(k.mod)
 		// Where the guest's memory is address space reserved for its
 		// largest size plus guard pages (Unix), it goes back now rather
 		// than when the garbage collector gets to the instance.
@@ -436,6 +451,7 @@ func (k *Kernel) stopAndTakeState() ([]byte, *base.Module) {
 		k.tasks.running.Wait()
 		k.jit.release(k.mod)
 		k.sys.restore(k.mod)
+		k.cpu.release(k.mod)
 		if k.mappedMem != nil {
 			k.mappedMemCleanup.Stop()
 			k.mappedMemCleanup = runtime.Cleanup{}

@@ -9,11 +9,11 @@ import (
 
 	linux "github.com/goccy/go-linux"
 	"github.com/goccy/go-linux/internal/jit"
+	"github.com/goccy/go-linux/internal/translate"
 )
 
 // guestWorkloads are programs whose output depends only on themselves:
-// a machine with the guest CPU's JIT must print exactly what one
-// without it prints.
+// a machine with either JIT must print exactly what one without prints.
 var guestWorkloads = []struct{ name, script string }{
 	{"shell arithmetic", `i=0; s=0; while [ $i -lt 20000 ]; do s=$(( (s * 31 + i) % 1000003 )); i=$((i+1)); done; echo $s`},
 	{"sort", `seq 1 30000 | awk '{ print ($1 * 7919) % 100003 }' | sort -n | md5sum`},
@@ -24,27 +24,34 @@ var guestWorkloads = []struct{ name, script string }{
 	{"files", `mkdir -p /tmp/d && i=0; while [ $i -lt 200 ]; do echo $i > /tmp/d/f$i; i=$((i+1)); done; cat /tmp/d/* | sort -n | tail -1; ls /tmp/d | wc -l; rm -r /tmp/d`},
 }
 
-// nativeCode skips a test of the JIT on a platform it has no code
+// nativeCode skips a test of a JIT on a platform it has no code
 // generator for, and fails it where it has one (arm64 on Linux and
 // macOS) and does not run: there a JIT that broke is no skip.
-func nativeCode(t testing.TB) {
+func nativeCode(t testing.TB, kind linux.JIT) {
 	t.Helper()
-	err := jit.Available()
+	var err error
+	switch kind {
+	case linux.RegionJIT:
+		err = jit.Available()
+	case linux.BasicBlockJIT:
+		err = translate.Available()
+	default:
+		t.Fatalf("nativeCode of %v", kind)
+	}
 	if err == nil {
 		return
 	}
 	if runtime.GOARCH != "arm64" || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") {
 		t.Skipf("no native code on %s/%s: %v", runtime.GOOS, runtime.GOARCH, err)
 	}
-	t.Fatalf("the JIT does not run on %s/%s, which it is built for: %v", runtime.GOOS, runtime.GOARCH, err)
+	t.Fatalf("%v does not run on %s/%s, which it is built for: %v", kind, runtime.GOOS, runtime.GOARCH, err)
 }
 
-// TestGuestJITMatchesInterpreter runs the workloads on a machine without
-// the JIT and on one with it, and compares what they print.
+// TestGuestJITMatchesInterpreter runs the workloads on a machine
+// without a JIT and on one with each JIT, and compares what they print.
 func TestGuestJITMatchesInterpreter(t *testing.T) {
-	nativeCode(t)
-	run := func(withJIT bool) []linux.Result {
-		vm, err := linux.New(linux.Config{CPU: linux.CPUConfig{JIT: withJIT}})
+	run := func(t *testing.T, kind linux.JIT) []linux.Result {
+		vm, err := linux.New(linux.Config{CPU: linux.CPUConfig{JIT: kind}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,26 +63,40 @@ func TestGuestJITMatchesInterpreter(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", w.name, err)
 			}
-			t.Logf("%s (JIT %v): %v", w.name, withJIT, time.Since(start))
+			t.Logf("%s (%v): %v", w.name, kind, time.Since(start))
 			out = append(out, res)
 		}
 		return out
 	}
-	want := run(false)
-	got := run(true)
+	want := run(t, linux.NoJIT)
 	for i, w := range guestWorkloads {
-		if want[i] != got[i] {
-			t.Errorf("%s: without the JIT %+v, with it %+v", w.name, want[i], got[i])
-			continue
-		}
 		if want[i].ExitCode != 0 || want[i].Stdout == "" {
 			t.Errorf("%s: %+v", w.name, want[i])
 		}
 	}
+	for _, kind := range []linux.JIT{linux.RegionJIT, linux.BasicBlockJIT} {
+		t.Run(kind.String(), func(t *testing.T) {
+			nativeCode(t, kind)
+			got := run(t, kind)
+			for i, w := range guestWorkloads {
+				if want[i] != got[i] {
+					t.Errorf("%s: without a JIT %+v, with %v %+v", w.name, want[i], kind, got[i])
+				}
+			}
+		})
+	}
+}
+
+// An unknown JIT is refused.
+func TestUnknownJITIsRefused(t *testing.T) {
+	if vm, err := linux.New(linux.Config{CPU: linux.CPUConfig{JIT: linux.BasicBlockJIT + 1}}); err == nil {
+		closeNow(t, vm)
+		t.Fatal("New accepted JIT(3)")
+	}
 }
 
 func TestGuestJITCacheAcrossRestores(t *testing.T) {
-	nativeCode(t)
+	nativeCode(t, linux.RegionJIT)
 	cache := linux.NewJITCache()
 	t.Cleanup(func() {
 		if err := cache.Close(); err != nil {
@@ -83,7 +104,7 @@ func TestGuestJITCacheAcrossRestores(t *testing.T) {
 		}
 	})
 
-	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: true, JITCache: cache}})
+	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache}})
 	snap := snapshot(t, base)
 
 	const script = `dd if=/dev/zero bs=64k count=16 2>/dev/null | sha256sum`
@@ -91,7 +112,7 @@ func TestGuestJITCacheAcrossRestores(t *testing.T) {
 	const restores = 20
 	for i := range restores {
 		vm, err := linux.Restore(snap, linux.Config{
-			CPU: linux.CPUConfig{JIT: true, JITCache: cache},
+			CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache},
 		})
 		if err != nil {
 			t.Fatalf("restore %d: %v", i, err)
@@ -125,7 +146,7 @@ func TestGuestJITCacheAcrossRestores(t *testing.T) {
 }
 
 func TestGuestJITCacheConcurrentRestores(t *testing.T) {
-	nativeCode(t)
+	nativeCode(t, linux.RegionJIT)
 	cache := linux.NewJITCache()
 	t.Cleanup(func() {
 		if err := cache.Close(); err != nil {
@@ -133,7 +154,7 @@ func TestGuestJITCacheConcurrentRestores(t *testing.T) {
 		}
 	})
 
-	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: true, JITCache: cache}})
+	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache}})
 	snap := snapshot(t, base)
 
 	const script = `dd if=/dev/zero bs=64k count=8 2>/dev/null | sha256sum`
@@ -144,7 +165,7 @@ func TestGuestJITCacheConcurrentRestores(t *testing.T) {
 			defer wg.Done()
 			for i := range 3 {
 				vm, err := linux.Restore(snap, linux.Config{
-					CPU: linux.CPUConfig{JIT: true, JITCache: cache},
+					CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache},
 				})
 				if err != nil {
 					t.Errorf("g%d/%d restore: %v", g, i, err)
@@ -167,8 +188,8 @@ func TestGuestJITCacheConcurrentRestores(t *testing.T) {
 }
 
 func TestGuestJITCacheRestoreTiming(t *testing.T) {
-	nativeCode(t)
-	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: true}})
+	nativeCode(t, linux.RegionJIT)
+	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: linux.RegionJIT}})
 	snap := snapshot(t, base)
 
 	const (
@@ -180,7 +201,7 @@ func TestGuestJITCacheRestoreTiming(t *testing.T) {
 		start := time.Now()
 		for i := range restores {
 			vm, err := linux.Restore(snap, linux.Config{
-				CPU: linux.CPUConfig{JIT: true, JITCache: cache},
+				CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache},
 			})
 			if err != nil {
 				t.Fatalf("%s restore %d: %v", name, i, err)
@@ -220,7 +241,7 @@ func TestGuestJITCacheRestoreTiming(t *testing.T) {
 }
 
 func TestGuestJITCacheAcrossResets(t *testing.T) {
-	nativeCode(t)
+	nativeCode(t, linux.RegionJIT)
 	cache := linux.NewJITCache()
 	t.Cleanup(func() {
 		if err := cache.Close(); err != nil {
@@ -228,7 +249,7 @@ func TestGuestJITCacheAcrossResets(t *testing.T) {
 		}
 	})
 
-	cfg := linux.Config{CPU: linux.CPUConfig{JIT: true, JITCache: cache}}
+	cfg := linux.Config{CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache}}
 	base := boot(t, cfg)
 	snap := snapshot(t, base)
 	if err := snap.PrepareCoW(); err != nil {
@@ -292,20 +313,20 @@ func TestCPUConfigComparable(t *testing.T) {
 	if (linux.CPUConfig{}) != (linux.CPUConfig{}) {
 		t.Fatal("zero CPUConfig != zero CPUConfig")
 	}
-	if (linux.CPUConfig{JIT: true, Blocks: a}) != (linux.CPUConfig{JIT: true, Blocks: a}) {
+	if (linux.CPUConfig{JIT: linux.RegionJIT, Blocks: a}) != (linux.CPUConfig{JIT: linux.RegionJIT, Blocks: a}) {
 		t.Fatal("identical CPUConfig with pointer BlockHook did not compare equal")
 	}
-	if (linux.CPUConfig{JIT: true, Blocks: a}) == (linux.CPUConfig{JIT: true, Blocks: b}) {
+	if (linux.CPUConfig{JIT: linux.RegionJIT, Blocks: a}) == (linux.CPUConfig{JIT: linux.RegionJIT, Blocks: b}) {
 		t.Fatal("distinct pointer BlockHooks compared equal")
 	}
 }
 
 func TestGuestJITBlockHook(t *testing.T) {
-	nativeCode(t)
+	nativeCode(t, linux.RegionJIT)
 
 	// JIT: false must never fire Blocks.
 	offHook := newBlockCollector()
-	vmOff := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: false, Blocks: offHook}})
+	vmOff := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: linux.NoJIT, Blocks: offHook}})
 	res, err := vmOff.Exec(context.Background(), "sh", "-c", `dd if=/dev/zero bs=64k count=8 2>/dev/null | sha256sum`)
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("JIT=false exec: %+v, %v", res, err)
@@ -322,7 +343,7 @@ func TestGuestJITBlockHook(t *testing.T) {
 		}
 	})
 
-	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: true, JITCache: cache}})
+	base := boot(t, linux.Config{CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache}})
 	snap := snapshot(t, base)
 	if err := snap.PrepareCoW(); err != nil {
 		t.Fatalf("PrepareCoW: %v", err)
@@ -331,7 +352,7 @@ func TestGuestJITBlockHook(t *testing.T) {
 	runWorkload := func(script string) (int, map[uint64]int) {
 		hook := newBlockCollector()
 		vm, err := linux.Restore(snap, linux.Config{
-			CPU: linux.CPUConfig{JIT: true, JITCache: cache, Blocks: hook},
+			CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache, Blocks: hook},
 		})
 		if err != nil {
 			t.Fatalf("restore: %v", err)
@@ -371,7 +392,7 @@ func TestGuestJITBlockHook(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			var hook *blockCollector
-			cfg := linux.Config{CPU: linux.CPUConfig{JIT: true, JITCache: cache}}
+			cfg := linux.Config{CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache}}
 			if id != 0 {
 				hook = newBlockCollector()
 				cfg.CPU.Blocks = hook
@@ -400,7 +421,7 @@ func TestGuestJITBlockHook(t *testing.T) {
 	// Machine.Reset propagates CPU.Blocks.
 	resetHook := newBlockCollector()
 	vmReset := restore(t, snap, linux.Config{
-		CPU: linux.CPUConfig{JIT: true, JITCache: cache, Blocks: resetHook},
+		CPU: linux.CPUConfig{JIT: linux.RegionJIT, JITCache: cache, Blocks: resetHook},
 	})
 	if res, err := vmReset.Exec(context.Background(), "sh", "-c", shaScript); err != nil || res.ExitCode != 0 {
 		t.Fatalf("pre-reset exec: %+v, %v", res, err)

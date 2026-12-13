@@ -70,9 +70,13 @@ func BenchmarkSyscallHook(b *testing.B) {
 					if useHostBin {
 						vm = bootHooked(b, hook, jit)
 					} else {
+						jitMode := linux.NoJIT
+						if jit {
+							jitMode = linux.RegionJIT
+						}
 						var err error
 						vm, err = linux.New(linux.Config{
-							CPU: linux.CPUConfig{JIT: jit, Syscalls: hook},
+							CPU: linux.CPUConfig{JIT: jitMode, Syscalls: hook},
 						})
 						if err != nil {
 							b.Fatal(err)
