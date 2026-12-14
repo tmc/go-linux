@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/oci"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/oci"
 )
 
 // plainImage is an image of one file, /content, and no programs: an

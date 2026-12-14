@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/internal/ocitest"
 )
 
 // asCommand is the variable that makes the test binary golinux itself:

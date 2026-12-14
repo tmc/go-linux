@@ -55,10 +55,10 @@ import (
 	"strings"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/erofs"
-	"github.com/goccy/go-linux/internal/rootfs"
-	"github.com/goccy/go-linux/internal/zstd"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/erofs"
+	"github.com/tmc/go-linux/internal/rootfs"
+	"github.com/tmc/go-linux/internal/zstd"
 )
 
 // Options says how images are made.

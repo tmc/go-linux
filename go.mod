@@ -1,4 +1,4 @@
-module github.com/goccy/go-linux
+module github.com/tmc/go-linux
 
 go 1.25.12
 

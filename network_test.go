@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/net"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/net"
 )
 
 // The outside world of these tests: names with public addresses whose

@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goccy/go-linux/internal/translate"
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
+	"github.com/tmc/go-linux/internal/translate"
 )
 
 // guestPageSize is the size of a page of the guest's memory, the unit

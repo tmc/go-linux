@@ -5,7 +5,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // kernel32.dll is in every Windows process, so its name alone finds it.

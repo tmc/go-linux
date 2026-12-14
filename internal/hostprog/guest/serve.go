@@ -12,7 +12,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
 )
 
 // The system calls and the flag that read and write without waiting,

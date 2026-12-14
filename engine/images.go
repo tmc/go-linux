@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/oci"
 )
 
 // reference is an image's name as a client gives it to pull: a name and

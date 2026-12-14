@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/kernel"
 )
 
 // The address space a kernel reserves for its memory is a mapping of

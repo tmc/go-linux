@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // noopHook sees every call and does nothing.

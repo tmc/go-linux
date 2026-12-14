@@ -14,8 +14,8 @@ import (
 	"testing/fstest"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/net"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/net"
 )
 
 type dummyImage struct {

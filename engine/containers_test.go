@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/internal/ocitest"
 )
 
 // A container has the host directories it binds, read-only where the

@@ -9,7 +9,7 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
 )
 
 // initSocket is where the init of an image's root takes requests to

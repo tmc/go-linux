@@ -10,7 +10,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // A file's inode number, device and link count are known on Windows

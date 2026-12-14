@@ -7,8 +7,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
-	"github.com/goccy/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/session"
 )
 
 // CopyTo unpacks a tar archive into a directory of the machine, as

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/ocitest"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/ocitest"
 )
 
 // bootWithHealthcheck boots a machine of an image whose health check

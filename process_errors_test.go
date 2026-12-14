@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // expect is a list of operations of a host program and the errors they

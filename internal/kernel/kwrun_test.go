@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/translate"
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
+	"github.com/tmc/go-linux/internal/translate"
 )
 
 // The kernel calls kw_run through its slot: a kernel boots and runs

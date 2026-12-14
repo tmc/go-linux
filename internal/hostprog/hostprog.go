@@ -13,7 +13,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
 )
 
 // Guest is the guest's end, an executable for the guest (Linux on

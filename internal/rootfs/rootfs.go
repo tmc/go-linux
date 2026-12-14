@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goccy/go-linux/internal/erofs"
+	"github.com/tmc/go-linux/internal/erofs"
 )
 
 // The marks of a layer: a file named whiteout+NAME removes NAME from

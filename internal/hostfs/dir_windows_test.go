@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // TestDirModeIsWhetherAFileCanBeWritten pins what the guest sees of the

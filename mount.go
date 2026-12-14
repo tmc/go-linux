@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostfs"
-	"github.com/goccy/go-linux/internal/p9"
-	"github.com/goccy/go-linux/internal/session"
-	"github.com/goccy/go-linux/internal/vsock"
+	"github.com/tmc/go-linux/internal/hostfs"
+	"github.com/tmc/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/vsock"
 )
 
 // Mount is a host file system the guest sees at Path.

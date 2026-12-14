@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/bindspec"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/bindspec"
+	"github.com/tmc/go-linux/oci"
 )
 
 // portBinding is where a port is published on the host.

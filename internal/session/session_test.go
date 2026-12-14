@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/session"
 )
 
 // Frame types and flags of the protocol, as the guest's session

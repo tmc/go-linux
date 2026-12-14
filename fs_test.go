@@ -8,8 +8,8 @@ import (
 	"testing"
 	"testing/fstest"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/ocitest"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/ocitest"
 )
 
 func openFS(t *testing.T, vm *linux.Machine) *linux.FS {

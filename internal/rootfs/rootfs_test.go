@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/erofs"
+	"github.com/tmc/go-linux/internal/erofs"
 )
 
 // entry is one file of a layer: its header, and for a regular file its

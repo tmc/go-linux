@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/oci"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/oci"
 )
 
 // dockerClient is a client of the Docker Engine API on a unix socket,

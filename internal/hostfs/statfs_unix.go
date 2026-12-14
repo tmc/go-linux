@@ -5,7 +5,7 @@ package hostfs
 import (
 	"syscall"
 
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 func statFS(path string) (p9.StatFS, error) {

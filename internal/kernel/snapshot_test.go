@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/kernel"
-	"github.com/goccy/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/session"
 )
 
 // restore resumes snap in a new kernel that runs until the test ends.

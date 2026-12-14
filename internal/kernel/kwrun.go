@@ -3,9 +3,9 @@ package kernel
 import (
 	"fmt"
 
-	"github.com/goccy/go-linux/internal/translate"
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
+	"github.com/tmc/go-linux/internal/translate"
 )
 
 // The guest CPU's functions kw_run, kw_set_pgd, kw_flush_tlb_all and

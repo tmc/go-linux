@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/ocitest"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/ocitest"
 )
 
 func assertUIDGID(t *testing.T, vm *linux.Machine, overrideUser string) {

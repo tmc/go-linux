@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/oci"
 )
 
 // serveRegistry serves images as a registry does: the manifests by

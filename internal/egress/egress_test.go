@@ -10,9 +10,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/netrule"
-	"github.com/goccy/go-linux/internal/netstack"
-	"github.com/goccy/go-linux/net"
+	"github.com/tmc/go-linux/internal/netrule"
+	"github.com/tmc/go-linux/internal/netstack"
+	"github.com/tmc/go-linux/net"
 )
 
 // host is a host network the test makes up: names and their addresses,

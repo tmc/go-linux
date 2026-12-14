@@ -15,9 +15,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/kernel"
-	"github.com/goccy/go-linux/internal/netstack"
-	"github.com/goccy/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/netstack"
+	"github.com/tmc/go-linux/internal/session"
 )
 
 // internet is a made-up outside world for the guest: one name, one

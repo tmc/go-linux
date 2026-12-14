@@ -8,9 +8,9 @@ import (
 	"slices"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/oci"
 )
 
 type built = ocitest.Image

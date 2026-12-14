@@ -8,8 +8,8 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostfs"
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/hostfs"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // hostFile is the content of a host file below root.

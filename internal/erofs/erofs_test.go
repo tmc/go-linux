@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/erofs"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/erofs"
 )
 
 // tree is an image in the making and what the guest must say of it.

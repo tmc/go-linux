@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/jit"
+	"github.com/tmc/go-linux/internal/jit"
 )
 
 // jitModule is a module of the shape kwemu hands the host, around the

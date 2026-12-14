@@ -6,7 +6,7 @@ import (
 	"runtime/debug"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/kernel"
 )
 
 func TestCoWClosedKernelsGiveTheirAddressSpaceBack(t *testing.T) {

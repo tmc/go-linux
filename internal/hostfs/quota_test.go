@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // quotaDir opens a new host directory with a quota.

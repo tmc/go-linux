@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/engine"
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/engine"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/oci"
 )
 
 // daemon is a Server on a port of this computer, with the test image

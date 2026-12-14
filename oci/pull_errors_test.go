@@ -18,9 +18,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/hosterrno"
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/oci"
+	"github.com/tmc/go-linux/internal/hosterrno"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/oci"
 )
 
 // serveContent serves the content of each path below /v2/

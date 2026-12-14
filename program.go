@@ -15,9 +15,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostprog"
-	"github.com/goccy/go-linux/internal/hostprog/wire"
-	"github.com/goccy/go-linux/internal/vsock"
+	"github.com/tmc/go-linux/internal/hostprog"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/vsock"
 )
 
 // Program is a program of the host that the guest runs as one of its

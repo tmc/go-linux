@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goccy/go-linux/internal/vsock"
 	"github.com/goccy/linuxwasm2go/base"
+	"github.com/tmc/go-linux/internal/vsock"
 )
 
 // vsockDevice is the kernel's end of AF_VSOCK: a packet pipe between

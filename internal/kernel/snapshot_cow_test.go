@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/jit"
-	"github.com/goccy/go-linux/internal/kernel"
-	"github.com/goccy/go-linux/internal/translate"
+	"github.com/tmc/go-linux/internal/jit"
+	"github.com/tmc/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/translate"
 )
 
 func TestCoWSnapshotIsolationAndConcurrency(t *testing.T) {

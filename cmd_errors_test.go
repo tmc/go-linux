@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // errorOf is the error of a call that returns a value and an error.

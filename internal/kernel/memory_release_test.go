@@ -5,7 +5,7 @@ import (
 	"runtime/metrics"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/kernel"
 )
 
 // Each kernel reserves several gigabytes of address space for its

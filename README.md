@@ -1,7 +1,10 @@
 # go-linux
 
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/goccy/go-linux)](https://pkg.go.dev/github.com/goccy/go-linux)
-[![CI](https://github.com/goccy/go-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/goccy/go-linux/actions/workflows/ci.yml)
+This branch packages the [Fuzztape support changes](https://github.com/tmc/go-linux/tree/fuzztape-support)
+to [go-linux](https://github.com/goccy/go-linux) as `github.com/tmc/go-linux`.
+Install this branch with `go get github.com/tmc/go-linux@fuzztape-module`.
+Use the same module path for the root package and its subpackages.
+The upstream and fork types have distinct Go identities.
 
 A Linux machine inside a Go process: a real Linux kernel, translated to
 Go, that boots in 23 milliseconds on memory of its own and reaches
@@ -81,8 +84,8 @@ import (
 	"fmt"
 	"log"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/oci"
 )
 
 func main() {
@@ -234,7 +237,7 @@ What does not work as with docker:
 macOS, Linux and Windows on amd64 and arm64 (archives, and deb, rpm and
 apk packages for Linux), with the licenses and notices of what it carries
 ([THIRD-PARTY.md](THIRD-PARTY.md)); or
-`go install github.com/goccy/go-linux/cmd/golinux@latest`.
+`go install github.com/tmc/go-linux/cmd/golinux@fuzztape-module`.
 `golinux version` tells which it is.
 
 ```sh

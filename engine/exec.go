@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // execution is one program run in a container beside its own (docker

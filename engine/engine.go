@@ -35,9 +35,9 @@ import (
 	"sync"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/net"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/net"
+	"github.com/tmc/go-linux/oci"
 )
 
 // Options says how a Server runs containers.

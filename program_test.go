@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // program is a Config with one host program at /usr/bin/hosted.

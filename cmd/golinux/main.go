@@ -36,11 +36,11 @@ import (
 	"syscall"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/engine"
-	"github.com/goccy/go-linux/internal/bindspec"
-	"github.com/goccy/go-linux/net"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/engine"
+	"github.com/tmc/go-linux/internal/bindspec"
+	"github.com/tmc/go-linux/net"
+	"github.com/tmc/go-linux/oci"
 )
 
 func main() {

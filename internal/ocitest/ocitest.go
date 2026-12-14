@@ -17,7 +17,7 @@ import (
 	"sync"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // busybox is the base system's BusyBox, a program for the guest's

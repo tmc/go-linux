@@ -16,7 +16,7 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/goccy/go-linux/internal/netrule"
+	"github.com/tmc/go-linux/internal/netrule"
 )
 
 // AllowPolicy is an immutable allow rule: it permits one host pattern,

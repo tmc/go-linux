@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // predefined are docker's own networks and their drivers, which it

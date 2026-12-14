@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/goccy/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/session"
 )
 
 // defaultTerm is the kind of terminal a program is told of when its

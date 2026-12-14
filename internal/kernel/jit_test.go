@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/jit"
-	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/jit"
+	"github.com/tmc/go-linux/internal/kernel"
 )
 
 // runShell boots a kernel with the JIT on or off, runs script in its

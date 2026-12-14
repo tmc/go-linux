@@ -11,8 +11,8 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/goccy/go-linux/internal/hostfs"
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/hostfs"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // faultyFS fails where it is told to, as a file system fails when its

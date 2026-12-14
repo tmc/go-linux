@@ -11,7 +11,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // snapshotMagic starts a snapshot file; the length of its header (u32)

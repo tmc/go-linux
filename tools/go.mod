@@ -1,4 +1,4 @@
-module github.com/goccy/go-linux/tools
+module github.com/tmc/go-linux/tools
 
 go 1.26.0
 

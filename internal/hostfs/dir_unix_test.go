@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // TestDirRefusesAFIFOWithoutBlocking pins that a FIFO is not opened as

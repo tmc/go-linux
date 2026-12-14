@@ -1,8 +1,8 @@
 package linux
 
 import (
-	"github.com/goccy/go-linux/internal/jit"
-	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/jit"
+	"github.com/tmc/go-linux/internal/kernel"
 )
 
 // BlockHook receives the stable 64-bit identifier of each JIT-compiled

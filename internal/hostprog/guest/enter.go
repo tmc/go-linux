@@ -14,7 +14,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
 )
 
 // The exit codes of a program that could not be started, as shells

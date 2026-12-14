@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/net"
-	"github.com/goccy/go-linux/oci"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/net"
+	"github.com/tmc/go-linux/oci"
 )
 
 // loadImage is a test's container image as a machine's.

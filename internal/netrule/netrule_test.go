@@ -4,8 +4,8 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/netrule"
-	. "github.com/goccy/go-linux/net"
+	"github.com/tmc/go-linux/internal/netrule"
+	. "github.com/tmc/go-linux/net"
 )
 
 func compile(t *testing.T, allow []*AllowPolicy, deny []*DenyPolicy) *netrule.Access {

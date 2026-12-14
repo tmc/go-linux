@@ -9,7 +9,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/rootfs"
+	"github.com/tmc/go-linux/internal/rootfs"
 )
 
 // A gzip layer is read to its end, after the archive in it: its

@@ -14,13 +14,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goccy/go-linux/internal/egress"
-	"github.com/goccy/go-linux/internal/kernel"
-	"github.com/goccy/go-linux/internal/netrule"
-	"github.com/goccy/go-linux/internal/netstack"
-	"github.com/goccy/go-linux/internal/session"
-	"github.com/goccy/go-linux/internal/vsock"
-	"github.com/goccy/go-linux/net"
+	"github.com/tmc/go-linux/internal/egress"
+	"github.com/tmc/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/netrule"
+	"github.com/tmc/go-linux/internal/netstack"
+	"github.com/tmc/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/vsock"
+	"github.com/tmc/go-linux/net"
 )
 
 // Config configures a machine. Each field is one domain of the

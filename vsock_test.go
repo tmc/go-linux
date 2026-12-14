@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 const vsockProbeSrc = `package main

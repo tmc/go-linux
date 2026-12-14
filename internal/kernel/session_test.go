@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/kernel"
-	"github.com/goccy/go-linux/internal/session"
-	"github.com/goccy/go-linux/internal/vsock"
+	"github.com/tmc/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/vsock"
 )
 
 // start boots a kernel in the background and returns it once Run was

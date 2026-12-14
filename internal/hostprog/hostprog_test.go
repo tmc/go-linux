@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
 )
 
 // guest is the other end of a connection: what the guest's end, or a

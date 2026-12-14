@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goccy/go-linux/internal/netrule"
-	"github.com/goccy/go-linux/internal/netstack"
-	"github.com/goccy/go-linux/net"
+	"github.com/tmc/go-linux/internal/netrule"
+	"github.com/tmc/go-linux/internal/netstack"
+	"github.com/tmc/go-linux/net"
 )
 
 const (

@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/hostfs"
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/hostfs"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // Message types the tests send; a reply is the request's plus one.

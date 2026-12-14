@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/hosterrno"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/hosterrno"
 )
 
 // A connection Dial makes has the guest's address it was made to as its

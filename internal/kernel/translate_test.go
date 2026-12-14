@@ -7,9 +7,9 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/kernel"
-	"github.com/goccy/go-linux/internal/session"
-	"github.com/goccy/go-linux/internal/translate"
+	"github.com/tmc/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/translate"
 )
 
 // recordBytes is the size of one checkpoint of testdata/translate/insns.S

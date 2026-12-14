@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goccy/go-linux/internal/netstack"
+	"github.com/tmc/go-linux/internal/netstack"
 )
 
 // Network is a network of machines, as a docker network is one of

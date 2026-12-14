@@ -11,8 +11,8 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/goccy/go-linux/internal/ocitest"
-	"github.com/goccy/go-linux/oci"
+	"github.com/tmc/go-linux/internal/ocitest"
+	"github.com/tmc/go-linux/oci"
 )
 
 // layoutOfImage is the layout of one image, for the machine.

@@ -1,6 +1,6 @@
 package linux
 
-import "github.com/goccy/go-linux/internal/kernel"
+import "github.com/tmc/go-linux/internal/kernel"
 
 // A Syscall is one system call of a guest program: its arm64 number,
 // its arguments (x0 to x5) and its result. Pointer arguments are

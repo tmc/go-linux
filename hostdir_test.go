@@ -9,7 +9,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // A HostDir is an io/fs.FS of the directory's files, for the host as for

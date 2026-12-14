@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/goccy/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/session"
 )
 
 // Cmd is a program to run in the machine, in the shape of os/exec.Cmd.

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
-	"github.com/goccy/go-linux/internal/jit"
-	"github.com/goccy/go-linux/internal/translate"
+	linux "github.com/tmc/go-linux"
+	"github.com/tmc/go-linux/internal/jit"
+	"github.com/tmc/go-linux/internal/translate"
 )
 
 // guestWorkloads are programs whose output depends only on themselves:

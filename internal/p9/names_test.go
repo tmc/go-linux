@@ -10,8 +10,8 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostfs"
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/hostfs"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // hostTarget is the target of a host link below root.

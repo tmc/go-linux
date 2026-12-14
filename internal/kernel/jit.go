@@ -3,9 +3,9 @@ package kernel
 import (
 	"time"
 
-	"github.com/goccy/go-linux/internal/jit"
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
+	"github.com/tmc/go-linux/internal/jit"
 )
 
 // The guest CPU's JIT (kwemu) translates hot guest code into small wasm

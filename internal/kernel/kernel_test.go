@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/kernel"
 )
 
 // console collects guest console output from the kernel's goroutines.

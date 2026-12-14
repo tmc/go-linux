@@ -3,7 +3,7 @@ package linux_test
 import (
 	"testing"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 func TestParseSignal(t *testing.T) {

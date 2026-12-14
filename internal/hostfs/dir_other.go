@@ -5,7 +5,7 @@ package hostfs
 import (
 	"os"
 
-	"github.com/goccy/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/p9"
 )
 
 // pathAttr is the attributes of the host file at name, a link as the

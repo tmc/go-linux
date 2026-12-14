@@ -8,7 +8,7 @@ import (
 	"os/signal"
 	"time"
 
-	"github.com/goccy/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/kernel"
 )
 
 // console boots the kernel on the terminal: the guest's console is this

@@ -5,9 +5,9 @@ import (
 	"net"
 	"testing"
 
-	"github.com/goccy/go-linux/engine"
-	"github.com/goccy/go-linux/internal/hosterrno"
-	"github.com/goccy/go-linux/oci"
+	"github.com/tmc/go-linux/engine"
+	"github.com/tmc/go-linux/internal/hosterrno"
+	"github.com/tmc/go-linux/oci"
 )
 
 // A daemon cannot listen where another program does.

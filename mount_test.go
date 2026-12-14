@@ -14,7 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // sh runs a shell script in the guest and returns its standard output,

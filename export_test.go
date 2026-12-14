@@ -1,9 +1,9 @@
 package linux
 
 import (
-	"github.com/goccy/go-linux/internal/egress"
-	"github.com/goccy/go-linux/internal/netrule"
-	"github.com/goccy/go-linux/internal/netstack"
+	"github.com/tmc/go-linux/internal/egress"
+	"github.com/tmc/go-linux/internal/netrule"
+	"github.com/tmc/go-linux/internal/netstack"
 )
 
 // NewOnNetwork is New with a host network of the test's making: the

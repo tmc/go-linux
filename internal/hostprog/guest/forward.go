@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
 )
 
 // forward takes the host's connections to addresses of the guest: it

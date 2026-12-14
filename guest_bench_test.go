@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 // guestBenchmarks are the scripts of BenchmarkGuest and

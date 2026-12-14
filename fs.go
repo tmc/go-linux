@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostprog"
+	"github.com/tmc/go-linux/internal/hostprog"
 )
 
 // FS is a machine's file system as its programs see it (on a machine of

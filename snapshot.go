@@ -14,10 +14,10 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/goccy/go-linux/internal/egress"
-	"github.com/goccy/go-linux/internal/kernel"
-	"github.com/goccy/go-linux/internal/netrule"
-	"github.com/goccy/go-linux/internal/netstack"
+	"github.com/tmc/go-linux/internal/egress"
+	"github.com/tmc/go-linux/internal/kernel"
+	"github.com/tmc/go-linux/internal/netrule"
+	"github.com/tmc/go-linux/internal/netstack"
 )
 
 // Snapshot is a machine saved at one moment: its memory, which holds

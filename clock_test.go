@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	linux "github.com/goccy/go-linux"
+	linux "github.com/tmc/go-linux"
 )
 
 func guestUptimeSeconds(t *testing.T, vm *linux.Machine) float64 {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-linux/internal/erofs"
+	"github.com/tmc/go-linux/internal/erofs"
 )
 
 // closeAtEnd closes c when the test ends.

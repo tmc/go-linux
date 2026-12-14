@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
-	"github.com/goccy/go-linux/internal/vsock"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/vsock"
 )
 
 // Dial connects to an address inside the machine, as a program of the

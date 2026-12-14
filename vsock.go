@@ -5,10 +5,10 @@ import (
 	"fmt"
 	stdnet "net"
 
-	"github.com/goccy/go-linux/internal/hostprog/wire"
-	"github.com/goccy/go-linux/internal/p9"
-	"github.com/goccy/go-linux/internal/session"
-	"github.com/goccy/go-linux/internal/vsock"
+	"github.com/tmc/go-linux/internal/hostprog/wire"
+	"github.com/tmc/go-linux/internal/p9"
+	"github.com/tmc/go-linux/internal/session"
+	"github.com/tmc/go-linux/internal/vsock"
 )
 
 func validateVsockPort(port uint32) error {
