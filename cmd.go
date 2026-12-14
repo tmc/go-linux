@@ -242,7 +242,21 @@ func (c *Cmd) Start(ctx context.Context) error {
 	if len(c.Args) == 0 {
 		return errors.New("linux: no program to run")
 	}
-	command := c.vm.command(c.Args, env, dir, user, c.Terminal)
+	image, isOCI := c.vm.config.Image.(OCIImage)
+	effectiveUser := user
+	if isOCI && effectiveUser == "" {
+		effectiveUser = image.Config().User
+	}
+	uid, gid, numericPair, err := parseUserSpec(effectiveUser, isOCI)
+	if err != nil {
+		return err
+	}
+	if !isOCI && numericPair {
+		if err := c.vm.installGuestEnd(ctx); err != nil {
+			return err
+		}
+	}
+	command := c.vm.command(c.Args, env, dir, user, uid, gid, numericPair, c.Terminal)
 	if t := c.Terminal; t != nil {
 		command.Terminal = &session.Terminal{Rows: 24, Cols: 80, Term: t.Term}
 		if t.Rows > 0 && t.Cols > 0 {
