@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	linux "github.com/goccy/go-linux"
 	llama "github.com/goccy/go-llama"
 )
 
@@ -21,7 +22,7 @@ const attempts = 3
 // coder the failure to fix. One model writes one program at a time, so
 // the builds are queued.
 type builder struct {
-	coder     *coder
+	coder     Coder
 	modelIdle time.Duration // how long the model stays loaded after a build
 	jobs      chan buildJob
 }
@@ -32,7 +33,7 @@ type buildJob struct {
 	change string
 }
 
-func newBuilder(c *coder, modelIdle time.Duration) *builder {
+func newBuilder(c Coder, modelIdle time.Duration) *builder {
 	return &builder{coder: c, modelIdle: modelIdle, jobs: make(chan buildJob, 64)}
 }
 
@@ -203,16 +204,34 @@ if (fs.existsSync("/data/app.db")) {
   for (const row of db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all()) console.log(row.sql + ";");
 }`
 
-// tables is what tablesScript prints, in a machine booted with the last
-// generation's data: the app is not woken, nor its program built.
+// nextBuildConfig prepares the space's quota-bounded /data and
+// incremental /app/.next/cache HostDirs and returns the linux.Config
+// used for next build. Repeated edits reuse /app/.next/cache across
+// builds without exceeding BuildCacheQuota.
+func (s *space) nextBuildConfigLocked() (linux.Config, error) {
+	if _, err := s.ensureDataHostDirLocked(); err != nil {
+		return linux.Config{}, err
+	}
+	if _, err := s.ensureCacheHostDirLocked(); err != nil {
+		return linux.Config{}, err
+	}
+	return s.rt.spaceConfig(s, true), nil
+}
+
+// tables is what tablesScript prints, in a machine mounting the space's
+// externalized /data HostDir directly: the app is not woken, nor its
+// program built.
 func (s *space) tables(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	data, err := s.openDataLocked()
-	s.mu.Unlock()
-	if err != nil {
+	if _, err := s.ensureDataHostDirLocked(); err != nil {
+		s.mu.Unlock()
 		return "", err
 	}
-	vm, err := bootWithData(ctx, s.rt.config(), data)
+	cfg := s.rt.spaceConfig(s, false)
+	cfg.Limits.StepLimit = 0
+	s.mu.Unlock()
+
+	vm, err := linux.New(cfg)
 	if err != nil {
 		return "", err
 	}

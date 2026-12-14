@@ -5,34 +5,156 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	linux "github.com/goccy/go-linux"
+	linuxnet "github.com/goccy/go-linux/net"
 )
 
+// Default v2 runtime resource bounds and pool sizing.
+const (
+	defaultDataQuota       = 64 << 20  // 64 MiB per app /data HostDir
+	defaultBuildCacheQuota = 128 << 20 // 128 MiB per app /app/.next/cache HostDir
+	defaultPoolSize        = 2         // warm CoW machines kept per active space
+	defaultMaxConcurrency  = 4         // max concurrent CoW machines per space
+	minAppUID              = 10000     // start of unprivileged per-app numeric UID:GID range
+	appUIDRange            = 50000     // [10000, 60000)
+)
+
+// runtimeOptions configures v2 resource bounds, CoW pooling, and
+// network policy for a runtime. Zero fields use sensible defaults.
+type runtimeOptions struct {
+	// DataQuota limits each app's externalized /data HostDir in bytes.
+	// Zero defaults to defaultDataQuota (64 MiB); negative disables quota.
+	DataQuota int64
+	// DataMaxFiles limits the number of files in each app's /data HostDir.
+	// Zero means no file-count limit.
+	DataMaxFiles int64
+	// BuildCacheQuota limits each app's /app/.next/cache HostDir in bytes.
+	// Zero defaults to defaultBuildCacheQuota (128 MiB); negative disables quota.
+	BuildCacheQuota int64
+	// PoolSize is the number of warm CoW machines kept idle per active space.
+	// Zero defaults to defaultPoolSize (2).
+	PoolSize int
+	// MaxConcurrency is the maximum number of concurrent CoW machines per space.
+	// Zero defaults to defaultMaxConcurrency (4).
+	MaxConcurrency int
+	// StepLimit caps guest WebAssembly steps per request (linux.Limits.StepLimit).
+	// Zero means no step limit.
+	StepLimit uint64
+	// EgressAllow is an optional allowlist of host patterns permitted for
+	// outbound guest network access. Empty preserves deny-all (no network).
+	EgressAllow []string
+}
+
+func (o runtimeOptions) withDefaults() runtimeOptions {
+	if o.DataQuota == 0 {
+		o.DataQuota = defaultDataQuota
+	} else if o.DataQuota < 0 {
+		o.DataQuota = 0
+	}
+	if o.BuildCacheQuota == 0 {
+		o.BuildCacheQuota = defaultBuildCacheQuota
+	} else if o.BuildCacheQuota < 0 {
+		o.BuildCacheQuota = 0
+	}
+	if o.PoolSize <= 0 {
+		o.PoolSize = defaultPoolSize
+	}
+	if o.MaxConcurrency <= 0 {
+		o.MaxConcurrency = defaultMaxConcurrency
+	}
+	if o.MaxConcurrency < o.PoolSize {
+		o.MaxConcurrency = o.PoolSize
+	}
+	return o
+}
+
+// parseEgressAllow parses a comma-separated list of egress host
+// patterns, trimming whitespace and omitting empty entries.
+func parseEgressAllow(csv string) []string {
+	if strings.TrimSpace(csv) == "" {
+		return nil
+	}
+	parts := strings.Split(csv, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if h := strings.TrimSpace(p); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// egressPolicies converts host patterns into go-linux AllowPolicy rules.
+func egressPolicies(hosts []string) []*linuxnet.AllowPolicy {
+	if len(hosts) == 0 {
+		return nil
+	}
+	policies := make([]*linuxnet.AllowPolicy, 0, len(hosts))
+	for _, h := range hosts {
+		policies = append(policies, linuxnet.Allow(h))
+	}
+	return policies
+}
+
+// spaceUIDGID derives a deterministic unprivileged numeric UID and GID
+// in [10000, 60000) for a space ID, independent of /etc/passwd and
+// /etc/group.
+func spaceUIDGID(id string) (uid, gid int) {
+	if id == "" {
+		return minAppUID, minAppUID
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	n := minAppUID + int(h.Sum32()%appUIDRange)
+	return n, n
+}
+
 // runtime is the serverless container runtime: the spaces, each an app
-// with a machine of its own while it is in use and nothing but files
-// while it is not.
+// with a warm CoW machine pool while it is in use and nothing but files
+// (and its externalized /data HostDir) while it is not.
 type runtime struct {
-	dir       string
-	image     linux.Image
-	cpu       linux.CPUConfig
-	toolchain *linux.HostDir // node_modules of every app, read-only
+	dir         string
+	image       linux.Image
+	cpu         linux.CPUConfig
+	toolchain   *linux.HostDir // node_modules of every app, read-only
+	opts        runtimeOptions
+	egressAllow []*linuxnet.AllowPolicy
 
 	mu     sync.Mutex
 	spaces map[string]*space
 }
 
-// openRuntime opens the spaces kept in dir. The apps' machines mount
-// toolchain as their node_modules; the runtime does not close it.
+// openRuntime opens the spaces kept in dir using default v2 options.
+// The apps' machines mount toolchain as their node_modules; the runtime
+// does not close it.
 func openRuntime(dir string, image linux.Image, cpu linux.CPUConfig, toolchain *linux.HostDir) (*runtime, error) {
-	rt := &runtime{dir: filepath.Join(dir, "spaces"), image: image, cpu: cpu, toolchain: toolchain, spaces: map[string]*space{}}
+	return openRuntimeWithOptions(dir, image, cpu, toolchain, runtimeOptions{})
+}
+
+// openRuntimeWithOptions opens the spaces kept in dir with explicit v2
+// resource bounds, pool sizing, and egress policy.
+func openRuntimeWithOptions(dir string, image linux.Image, cpu linux.CPUConfig, toolchain *linux.HostDir, opts runtimeOptions) (*runtime, error) {
+	opts = opts.withDefaults()
+	rt := &runtime{
+		dir:         filepath.Join(dir, "spaces"),
+		image:       image,
+		cpu:         cpu,
+		toolchain:   toolchain,
+		opts:        opts,
+		egressAllow: egressPolicies(opts.EgressAllow),
+		spaces:      map[string]*space{},
+	}
 	if err := os.MkdirAll(rt.dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -56,22 +178,63 @@ func openRuntime(dir string, image linux.Image, cpu linux.CPUConfig, toolchain *
 	return rt, nil
 }
 
-// config is the Config of every app's machine: the Node.js image, and
-// of the host nothing but the toolchain, read-only. An app reaches no
-// network and no other file of the host; the runtime reaches the app
-// through vm.Dial.
+// config is the base Config of an app's machine without per-space
+// mounts. Prefer spaceConfig for per-app /data, .next/cache, UID:GID,
+// and StepLimit isolation.
 func (rt *runtime) config() linux.Config {
-	return linux.Config{
+	cfg := linux.Config{
 		Image:   rt.image,
 		CPU:     rt.cpu,
 		Limits:  linux.Limits{MemoryBytes: machineMemory},
 		Process: linux.ProcessConfig{Env: processEnv},
-		Mounts:  []linux.Mount{{Path: "/app/node_modules", FS: rt.toolchain, ReadOnly: true}},
 	}
+	if rt.toolchain != nil {
+		cfg.Mounts = append(cfg.Mounts, linux.Mount{Path: "/app/node_modules", FS: rt.toolchain, ReadOnly: true})
+	}
+	if len(rt.egressAllow) > 0 {
+		cfg.Network = linux.NetworkConfig{Allow: rt.egressAllow}
+	}
+	return cfg
+}
+
+// spaceConfig builds the linux.Config for a specific space's machine.
+// When build is true, it mounts the incremental /app/.next/cache HostDir
+// and omits the per-request StepLimit so next build can complete; when
+// build is false, it applies StepLimit and numeric UID:GID process
+// execution.
+func (rt *runtime) spaceConfig(s *space, build bool) linux.Config {
+	cfg := rt.config()
+	if s.dataHostDir != nil {
+		// Uncached ensures concurrent CoW clones observe each other's
+		// /data writes immediately without stale 9P page-cache retention.
+		cfg.Mounts = append(cfg.Mounts, linux.Mount{
+			Path:     dataDir,
+			FS:       s.dataHostDir,
+			Uncached: true,
+		})
+	}
+	if build && s.cacheHostDir != nil {
+		cfg.Mounts = append(cfg.Mounts, linux.Mount{
+			Path: nextCacheDir,
+			FS:   s.cacheHostDir,
+		})
+	}
+	if !build {
+		cfg.Limits.StepLimit = rt.opts.StepLimit
+		cfg.Process.User = s.appUser()
+	}
+	return cfg
 }
 
 func (rt *runtime) load(id string) (*space, error) {
-	s := &space{rt: rt, id: id, dir: filepath.Join(rt.dir, id)}
+	uid, gid := spaceUIDGID(id)
+	s := &space{
+		rt:     rt,
+		id:     id,
+		dir:    filepath.Join(rt.dir, id),
+		appUID: uid,
+		appGID: gid,
+	}
 	var record spaceRecord
 	if err := readJSON(filepath.Join(s.dir, spaceFile), &record); err != nil {
 		return nil, err
@@ -121,8 +284,17 @@ func (rt *runtime) create(request string) (*space, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return nil, err
 	}
-	s := &space{rt: rt, id: hex.EncodeToString(b[:]), request: request, created: time.Now()}
-	s.dir = filepath.Join(rt.dir, s.id)
+	id := hex.EncodeToString(b[:])
+	uid, gid := spaceUIDGID(id)
+	s := &space{
+		rt:      rt,
+		id:      id,
+		dir:     filepath.Join(rt.dir, id),
+		request: request,
+		created: time.Now(),
+		appUID:  uid,
+		appGID:  gid,
+	}
 	if err := os.Mkdir(s.dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -157,8 +329,8 @@ func (rt *runtime) list() []*space {
 	return spaces
 }
 
-// sleepIdle closes, every second, the machines of the apps no request
-// has used for idle, until stop is closed.
+// sleepIdle closes, every second, the machine pools of the apps no
+// request has used for idle, until stop is closed.
 func (rt *runtime) sleepIdle(idle time.Duration, stop <-chan struct{}) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -174,15 +346,24 @@ func (rt *runtime) sleepIdle(idle time.Duration, stop <-chan struct{}) {
 	}
 }
 
-// Close closes every machine. Every app's state is saved already.
+// Close closes every machine pool and then releases each space's
+// externalized HostDirs.
 func (rt *runtime) Close() {
 	for _, s := range rt.list() {
 		s.gate.Lock()
 		s.mu.Lock()
 		s.detachLocked()
+		s.closeHostDirsLocked()
 		s.mu.Unlock()
 		s.gate.Unlock()
 	}
+}
+
+func (s *space) appUser() string {
+	if s.appUID == 0 {
+		return fmt.Sprintf("%d:%d", minAppUID, minAppUID)
+	}
+	return fmt.Sprintf("%d:%d", s.appUID, s.appGID)
 }
 
 func (s *space) writeRecord() error {

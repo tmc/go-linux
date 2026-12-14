@@ -74,9 +74,18 @@ func serveCommand(args []string) (err error) {
 	addr := flags.String("addr", "127.0.0.1:8080", "the address to serve the console and the apps at")
 	data := flags.String("data", "data", "the directory the apps are kept in")
 	model := flags.String("model", filepath.Join("models", codingModel.file), "the GGUF model that writes the apps")
-	idle := flags.Duration("idle", 5*time.Second, "how long an app's machine runs on after its last request")
+	idle := flags.Duration("idle", 5*time.Second, "how long an app's machine pool runs on after its last request")
 	modelIdle := flags.Duration("model-idle", 5*time.Minute, "how long the model stays loaded after the last build")
 	jit := flags.Bool("jit", defaultJIT, "translate the machines' code to native code with go-linux's BasicBlockJIT (arm64 Linux and macOS hosts)")
+	dataQuota := flags.Int64("data-quota", defaultDataQuota, "per-app /data HostDir quota in bytes (negative disables quota)")
+	buildCacheQuota := flags.Int64("build-cache-quota", defaultBuildCacheQuota, "per-app /app/.next/cache HostDir quota in bytes (negative disables quota)")
+	poolSize := flags.Int("pool-size", defaultPoolSize, "warm CoW machines kept per active app")
+	maxConcurrency := flags.Int("max-concurrency", defaultMaxConcurrency, "maximum concurrent CoW machines per app")
+	stepLimit := flags.Uint64("step-limit", 0, "per-request guest CPU step budget (0 = unlimited)")
+	egressAllow := flags.String("egress-allow", "", "comma-separated allowlisted egress hosts (empty = no network)")
+	llmURL := flags.String("llm-url", "", "OpenAI-compatible /chat/completions base URL (env: LLM_BASE_URL, OPENAI_BASE_URL)")
+	llmModel := flags.String("llm-model", "", "model name for the OpenAI-compatible API (env: LLM_MODEL, OPENAI_MODEL)")
+	llmKey := flags.String("llm-key", "", "API key for the OpenAI-compatible API (env: LLM_API_KEY, OPENAI_API_KEY)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -107,19 +116,36 @@ func serveCommand(args []string) (err error) {
 	}
 	// Closed after the runtime has closed the machines that mount it.
 	defer func() { err = errors.Join(err, toolchain.Close()) }()
-	rt, err := openRuntime(*data, image, cpuConfig(*jit), toolchain)
+	opts := runtimeOptions{
+		DataQuota:       *dataQuota,
+		BuildCacheQuota: *buildCacheQuota,
+		PoolSize:        *poolSize,
+		MaxConcurrency:  *maxConcurrency,
+		StepLimit:       *stepLimit,
+		EgressAllow:     parseEgressAllow(*egressAllow),
+	}
+	rt, err := openRuntimeWithOptions(*data, image, cpuConfig(*jit), toolchain, opts)
 	if err != nil {
 		return errors.Join(err, ln.Close())
 	}
 	defer rt.Close()
 
-	// The model is loaded by the first build, not now: a runtime that
-	// builds nothing holds none of its memory.
-	coder, err := newCoder(*model)
-	if err != nil {
-		return errors.Join(fmt.Errorf("%w (run `go run . fetch-model` first)", err), ln.Close())
+	// Use the OpenAI-compatible API coder when configured via flags or
+	// environment; otherwise fall back to the local go-llama model.
+	var appCoder Coder
+	if apiCfg, ok := ResolveAPICoderConfig(*llmURL, *llmModel, *llmKey); ok {
+		appCoder, err = NewAPICoder(apiCfg)
+		if err != nil {
+			return errors.Join(fmt.Errorf("configuring API coder: %w", err), ln.Close())
+		}
+		log.Printf("using OpenAI-compatible coder API at %s (model %s)", apiCfg.BaseURL, apiCfg.Model)
+	} else {
+		appCoder, err = newCoder(*model)
+		if err != nil {
+			return errors.Join(fmt.Errorf("%w (run `go run . fetch-model` first, or set -llm-url)", err), ln.Close())
+		}
 	}
-	builder := newBuilder(coder, *modelIdle)
+	builder := newBuilder(appCoder, *modelIdle)
 	built := make(chan struct{})
 	go func() {
 		defer close(built)
