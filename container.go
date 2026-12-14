@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/goccy/go-linux/internal/session"
 )
@@ -142,13 +144,96 @@ func (vm *Machine) rootedCommand(args []string) session.Command {
 	return session.Command{Args: args, Dir: "/", User: "0"}
 }
 
+// parseNumericID parses a non-negative Linux UID or GID in base 10.
+// It rejects signs, whitespace, non-digits, overflow beyond uint32,
+// and math.MaxUint32 (Linux's invalid-id sentinel, (uid_t)-1).
+func parseNumericID(s string) (uint32, error) {
+	if s == "" {
+		return 0, errors.New("empty id")
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("non-numeric id %q", s)
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || v == math.MaxUint32 {
+		return 0, fmt.Errorf("id %q out of range", s)
+	}
+	return uint32(v), nil
+}
+
+// looksMalformedNumeric reports whether s is a signed or overflowing
+// numeric ID that cannot be a valid user or group identifier.
+func looksMalformedNumeric(s string) bool {
+	if s == "" || s[0] == '-' || s[0] == '+' {
+		return true
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	_, err := parseNumericID(s)
+	return err != nil
+}
+
+// parseUserSpec validates spec and reports whether it is an explicit
+// numeric "uid:gid" pair. On non-OCI machines any spec containing ":"
+// must be a valid numeric "uid:gid" pair. On OCI machines malformed
+// "user:group" forms (empty sides, extra colons, signed or overflowing
+// numeric IDs) are rejected before starting the guest helper.
+func parseUserSpec(spec string, oci bool) (uid, gid uint32, numericPair bool, err error) {
+	userPart, groupPart, hasColon := strings.Cut(spec, ":")
+	if !hasColon {
+		return 0, 0, false, nil
+	}
+	if userPart == "" || groupPart == "" || strings.Contains(groupPart, ":") {
+		return 0, 0, false, fmt.Errorf("linux: invalid user %q", spec)
+	}
+	u, uErr := parseNumericID(userPart)
+	g, gErr := parseNumericID(groupPart)
+	if uErr == nil && gErr == nil {
+		return u, g, true, nil
+	}
+	if !oci {
+		return 0, 0, false, fmt.Errorf("linux: invalid user %q: expected numeric uid:gid", spec)
+	}
+	if looksMalformedNumeric(userPart) || looksMalformedNumeric(groupPart) {
+		return 0, 0, false, fmt.Errorf("linux: invalid user %q", spec)
+	}
+	return 0, 0, false, nil
+}
+
+func hasEnvVar(env []string, name string) bool {
+	prefix := name + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // command is the session command of a program: the program as it is in
-// the guest's own root, or in an OCIImage the guest's end entering the
-// image's root for it, with the image's configuration under what the
-// Config and the Cmd say.
-func (vm *Machine) command(args, env []string, dir, user string, terminal *Terminal) session.Command {
+// the guest's own root (or via guestRunAs for explicit numeric uid:gid),
+// or in an OCIImage the guest's end entering the image's root for it,
+// with the image's configuration under what the Config and the Cmd say.
+func (vm *Machine) command(args, env []string, dir, user string, uid, gid uint32, numericPair bool, terminal *Terminal) session.Command {
 	image, ok := vm.config.Image.(OCIImage)
 	if !ok {
+		if numericPair {
+			if dir == "" {
+				dir = "/"
+			}
+			if !hasEnvVar(env, "HOME") {
+				env = append([]string{"HOME=/"}, env...)
+			}
+			runas := make([]string, 0, 3+len(args))
+			runas = append(runas, guestRunAs, strconv.FormatUint(uint64(uid), 10), strconv.FormatUint(uint64(gid), 10))
+			runas = append(runas, args...)
+			return session.Command{Args: runas, Env: env, Dir: dir, User: "0"}
+		}
 		return session.Command{Args: args, Env: env, Dir: dir, User: user}
 	}
 

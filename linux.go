@@ -204,10 +204,12 @@ type ProcessConfig struct {
 	// WorkDir is the working directory. Empty is the user's home, or
 	// for an OCI image its working directory.
 	WorkDir string
-	// User is the account programs run as: a name, or a uid in
-	// decimal. Empty is the image's default user ("user" on the distro
-	// images, root on the base system, the image's own user on a
-	// OCI image, where "user:group" names a group too).
+	// User is the account programs run as: a name, a uid in decimal, or
+	// a numeric "uid:gid" pair (which runs without consulting /etc/passwd
+	// or /etc/group, with no supplementary groups). Empty is the image's
+	// default user ("user" on the distro images, root on the base system,
+	// the image's own user on an OCI image, where "user:group" names a
+	// group too).
 	User string
 }
 

@@ -3,6 +3,8 @@
 package main
 
 import (
+	"errors"
+	"math"
 	"os"
 	"os/signal"
 	"strconv"
@@ -254,6 +256,74 @@ type account struct {
 	home     string
 }
 
+// runas runs a program in the guest's own root as a numeric uid and gid,
+// clearing supplementary groups and without consulting /etc/passwd or
+// /etc/group:
+//
+//	runas UID GID PROGRAM ARGS...
+func runas(args []string) {
+	stop := func(code int, text string) {
+		writeAll(2, []byte("go-linux: "+text+"\n")) //nolint:errcheck // the standard error is the last place to tell
+		os.Exit(code)
+	}
+	if len(args) < 3 {
+		stop(cannotExecute, "runas: too few arguments")
+	}
+	uid, err := parseNumericID(args[0])
+	if err != nil {
+		stop(cannotExecute, "runas: invalid uid "+args[0])
+	}
+	gid, err := parseNumericID(args[1])
+	if err != nil {
+		stop(cannotExecute, "runas: invalid gid "+args[1])
+	}
+	program := args[2:]
+	if err := syscall.Setgroups([]int{}); err != nil {
+		stop(cannotExecute, "runas: setgroups: "+err.Error())
+	}
+	if err := syscall.Setgid(int(gid)); err != nil {
+		stop(cannotExecute, "runas: setgid: "+err.Error())
+	}
+	if err := syscall.Setuid(int(uid)); err != nil {
+		stop(cannotExecute, "runas: setuid: "+err.Error())
+	}
+	env := os.Environ()
+	file, errno := lookup(program[0], env)
+	if errno != 0 {
+		code := notFound
+		if errno != syscall.ENOENT {
+			code = cannotExecute
+		}
+		stop(code, program[0]+": "+errno.Error())
+	}
+	if err := syscall.Exec(file, program, env); err != nil {
+		code := cannotExecute
+		if errors.Is(err, syscall.ENOENT) {
+			code = notFound
+		}
+		stop(code, program[0]+": "+err.Error())
+	}
+}
+
+// parseNumericID parses a non-negative Linux UID or GID in base 10.
+// It rejects signs, whitespace, non-digits, overflow beyond uint32,
+// and math.MaxUint32 (Linux's invalid-id sentinel).
+func parseNumericID(s string) (uint32, error) {
+	if s == "" {
+		return 0, &lookupError{"empty id"}
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, &lookupError{"invalid id " + s}
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || v == math.MaxUint32 {
+		return 0, &lookupError{"id out of range " + s}
+	}
+	return uint32(v), nil
+}
+
 // lookupUser reads a user of an image's configuration: USER or
 // USER:GROUP, each a name or a number, in the root's /etc/passwd and
 // /etc/group. A name is looked for first, so a user named like a
@@ -266,29 +336,32 @@ func lookupUser(spec string) (account, error) {
 		return who, nil
 	}
 	user, group, hasGroup := strings.Cut(spec, ":")
+	if hasGroup && (user == "" || group == "" || strings.Contains(group, ":")) {
+		return who, &lookupError{"invalid user " + spec}
+	}
 	name := ""
 	found := false
 	for _, fields := range records("/etc/passwd", 7) {
-		uid, err := strconv.Atoi(fields[2])
-		gid, gidErr := strconv.Atoi(fields[3])
+		uid, err := parseNumericID(fields[2])
+		gid, gidErr := parseNumericID(fields[3])
 		if err != nil || gidErr != nil {
 			continue
 		}
 		if fields[0] == user || (!found && fields[2] == user) {
 			// A user of that name wins over one of that number.
 			byName := fields[0] == user
-			who.uid, who.gid, who.home, name, found = uid, gid, fields[5], fields[0], true
+			who.uid, who.gid, who.home, name, found = int(uid), int(gid), fields[5], fields[0], true
 			if byName {
 				break
 			}
 		}
 	}
 	if !found {
-		uid, err := strconv.Atoi(user)
-		if err != nil || uid < 0 {
+		uid, err := parseNumericID(user)
+		if err != nil {
 			return who, &lookupError{"the image has no user " + user}
 		}
-		who.uid = uid
+		who.uid = int(uid)
 	}
 	if who.home == "" {
 		who.home = "/"
@@ -296,13 +369,13 @@ func lookupUser(spec string) (account, error) {
 	groups := records("/etc/group", 4)
 	if !hasGroup {
 		for _, fields := range groups {
-			gid, err := strconv.Atoi(fields[2])
+			gid, err := parseNumericID(fields[2])
 			if err != nil || name == "" {
 				continue
 			}
 			for _, member := range strings.Split(fields[3], ",") {
 				if member == name {
-					who.groups = append(who.groups, gid)
+					who.groups = append(who.groups, int(gid))
 				}
 			}
 		}
@@ -310,23 +383,23 @@ func lookupUser(spec string) (account, error) {
 	}
 	found = false
 	for _, fields := range groups {
-		gid, err := strconv.Atoi(fields[2])
+		gid, err := parseNumericID(fields[2])
 		if err != nil {
 			continue
 		}
 		if fields[0] == group || (!found && fields[2] == group) {
-			who.gid, found = gid, true
+			who.gid, found = int(gid), true
 			if fields[0] == group {
 				break
 			}
 		}
 	}
 	if !found {
-		gid, err := strconv.Atoi(group)
-		if err != nil || gid < 0 {
+		gid, err := parseNumericID(group)
+		if err != nil {
 			return who, &lookupError{"the image has no group " + group}
 		}
-		who.gid = gid
+		who.gid = int(gid)
 	}
 	return who, nil
 }
