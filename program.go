@@ -121,6 +121,7 @@ const (
 	guestEnd     = "/usr/lib/go-linux/hostprog"
 	guestEndRule = "go-linux"
 	guestEnter   = "/usr/lib/go-linux/enter"
+	guestRunAs   = "/usr/lib/go-linux/runas"
 	guestForward = "/usr/lib/go-linux/forward"
 	guestInit    = "/usr/lib/go-linux/init"
 	guestKillAll = "/usr/lib/go-linux/killall"
@@ -148,7 +149,7 @@ func guestEndRegistration() string {
 const (
 	removeGuestEnd = `d=/proc/sys/fs/binfmt_misc
 [ ! -e "$d/$2" ] || echo -1 > "$d/$2"
-cd "$(dirname "$1")" && rm -f "$(basename "$1")" enter forward init copy killall`
+cd "$(dirname "$1")" && rm -f "$(basename "$1")" enter runas forward init copy killall`
 	installGuestEnd = `set -e
 d=/proc/sys/fs/binfmt_misc
 mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d
@@ -157,7 +158,7 @@ mkdir -p "$(dirname "$1")"
 rm -f "$1"
 cat > "$1"
 chmod 755 "$1"
-for name in enter forward init copy killall; do ln -sf "$(basename "$1")" "$(dirname "$1")/$name"; done
+for name in enter runas forward init copy killall; do ln -sf "$(basename "$1")" "$(dirname "$1")/$name"; done
 printf '%s' "$3" > $d/register`
 )
 

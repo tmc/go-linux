@@ -308,6 +308,27 @@ func (f *FS) Chmod(name string, mode fs.FileMode) error {
 	return asNamed(f.p.Chmod(p, mode), name)
 }
 
+// Chown changes the numeric uid and gid of the named file. A uid or gid
+// of -1 leaves that owner unchanged.
+func (f *FS) Chown(name string, uid, gid int) error {
+	p, err := guestName("chown", name)
+	if err != nil {
+		return err
+	}
+	return asNamed(f.p.Chown(p, uid, gid), name)
+}
+
+// Lchown changes the numeric uid and gid of the named file without
+// following a symbolic link. A uid or gid of -1 leaves that owner
+// unchanged.
+func (f *FS) Lchown(name string, uid, gid int) error {
+	p, err := guestName("lchown", name)
+	if err != nil {
+		return err
+	}
+	return asNamed(f.p.Lchown(p, uid, gid), name)
+}
+
 // Chtimes changes a file's access and modification times.
 func (f *FS) Chtimes(name string, atime, mtime time.Time) error {
 	p, err := guestName("chtimes", name)

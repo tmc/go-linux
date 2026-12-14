@@ -35,11 +35,13 @@ import (
 
 func main() {
 	// The program is another under each of its names: the one the
-	// kernel runs for a host program's file, enter, forward, init, copy
-	// and killall.
+	// kernel runs for a host program's file, enter, runas, forward,
+	// init, copy and killall.
 	switch name := os.Args[0]; name[strings.LastIndexByte(name, '/')+1:] {
 	case "enter":
 		enter(os.Args[1:])
+	case "runas":
+		runas(os.Args[1:])
 	case "forward":
 		forward()
 	case "init":
