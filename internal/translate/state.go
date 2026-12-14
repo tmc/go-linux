@@ -17,6 +17,10 @@ package translate
 //
 // The state, at S:
 //
+//	S-512 + 16*s  page cache s (pageCacheSlot): {the address of a guest
+//	              page, with pageCacheValid and pageCacheWritable; the
+//	              host address of that page}, for the loads and stores
+//	              through one base register; 0 when empty
 //	S-256 + 8*g   guest register g (0-30; 31 is sp)
 //	S + 8*k       the fields of misc (miscTPIDR, ...)
 //	S + 256       the TLB: tlbSets sets of two ways (the second looked at
@@ -31,6 +35,11 @@ package translate
 //	              pc, two ways a set (index and index ^ jumpWay); the tag
 //	              is pc XOR the epoch (miscEpoch), so that a new epoch
 //	              empties the cache at once
+//	linksOffset   the link slots: maxLinks of {the address a link goes to,
+//	              its pc}, a link's slot read as [x25, x17, LSL #3] with
+//	              x17 = linkIndex(slot)
+//	linkedOffset  the addresses of the slots the unlinked stub linked
+//	              since Go took its notes (miscLinked), linkedRing of them
 //
 // The guest's V registers stay in struct kw_regs, at the host address
 // miscVRegs; translated code keeps them in the host's V0-V31.
@@ -76,18 +85,30 @@ const (
 	miscZero            // a zero word: the interrupt word when there is none
 	miscEpoch           // the jump cache's epoch, in bits 48-63
 	miscVRegs           // host address of struct kw_regs's V registers
-	miscLinks           // host address of the link slots (CPU.links)
 	miscLinkSlot        // the unlinked stub's slot
+	miscLinked          // the slots the unlinked stub linked since Go took its notes (state.linked; CPU.drainLinked), linkedRing if more
+	miscHostFPCR        // the host's FPCR and FPSR while translated code runs
+	miscHostFPSR
+	miscFPState  // 1: the guest's FPCR and FPSR are in the host's (stubFPLoad)
+	miscResvAddr // the exclusive monitor (opExclusive): its address, ^0 when closed
+	miscResvSize // and its bytes
+	miscPCReturn // stubPageCache: where to go on (x17 as it was called)
+	miscPCSlot   // and the page cache it fills
 	miscCount    = 32
 )
 
 const (
-	tlbOffset   = 256
-	tlbBits     = 10
-	tlbSets     = 1 << tlbBits
-	jumpOffset  = tlbOffset + tlbSets*64
-	jumpBits    = 14
-	jumpEntries = 1 << jumpBits
+	tlbOffset    = 256
+	tlbBits      = 10
+	tlbSets      = 1 << tlbBits
+	jumpOffset   = tlbOffset + tlbSets*64
+	jumpBits     = 14
+	jumpEntries  = 1 << jumpBits
+	linksOffset  = jumpOffset + jumpEntries*16 // the link slots
+	maxLinks     = 1 << 17
+	linkedOffset = linksOffset + maxLinks*16 // the slots linked since Go took its notes
+	linkedBits   = 12
+	linkedRing   = 1 << linkedBits
 )
 
 // Why translated code returned, and what miscPC holds then.
@@ -98,15 +119,23 @@ const (
 	exitSyscall = 4 // an SVC retired: the guest pc past it
 	exitMiss    = 5 // a load or store missed the TLB: its access's host address
 	exitLoopIRQ = 6 // the interrupt word is set at a block's loop back: the block's host address
+	exitStep    = 7 // Go runs an instruction (CPU.step), an exclusive one translated code leaves out: the host address of its site
 )
 
 // state is the memory of the layout above. Translated code holds its
 // address in x25, so it lives as long as the CPU that owns it.
 type state struct {
-	regs [32]uint64
-	misc [miscCount]uint64
-	tlb  [tlbSets][2][4]uint64
-	jump [jumpEntries][2]uint64
+	pcache [16][2]uint64
+	regs   [32]uint64
+	misc   [miscCount]uint64
+	tlb    [tlbSets][2][4]uint64
+	jump   [jumpEntries][2]uint64
+	// links are the link slots (translate.go, linkRef): zero pages until
+	// slots take them, so that only the slots in use cost memory.
+	links [maxLinks][2]uint64
+	// linked are the addresses of the slots the unlinked stub linked
+	// since Go took its notes, the first linkedRing of them (miscLinked).
+	linked [linkedRing]uint64
 }
 
 const invalidTag = ^uint64(0)
@@ -120,6 +149,44 @@ func tlbIndex(vpn uint64) uint64 { return vpn & (tlbSets - 1) }
 
 // tlbIndexCode emits x17 = the TLB index of x16's page.
 func (a *asm) tlbIndexCode() { a.ubfx(t1, t0, 12, tlbBits) }
+
+// The page caches: a load or store through base register g, of a
+// power of two bytes at an address aligned to them, takes the page of
+// page cache pageCacheSlot[g] (-1: none) when its address is in that
+// page, and else checks the TLB and puts the page there. The registers
+// that keep their values across calls (x19-x28), the frame pointer and
+// sp hold the long-lived pointers a program accesses its data through:
+// an access through them finds the page of the one before nearly always.
+// The caches hold copies of TLB entries: emptied (clearPageCaches) where
+// an entry is (a mapping or a permission gone), not where one is evicted
+// (the page stays mapped).
+var pageCacheSlot = func() (s [32]int8) {
+	for g := range s {
+		s[g] = -1
+	}
+	for k, g := range pageCacheSlots {
+		s[g] = int8(k)
+	}
+	return s
+}()
+
+// pageCacheSlots are the base registers with a page cache, in order.
+var pageCacheSlots = []int{19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31}
+
+const (
+	pageCacheOffset   = -512  // S + pageCacheOffset: page cache 0
+	pageCacheValid    = 0x800 // in a page cache's page address
+	pageCacheWritable = 0x400 // and the page may be written
+)
+
+// clearPageCaches empties the page caches: their page addresses lack
+// pageCacheValid, so that no address finds them, and their host pages
+// are 0, as an emptied TLB entry's are.
+func (s *state) clearPageCaches() {
+	for i := range s.pcache {
+		s.pcache[i] = [2]uint64{}
+	}
+}
 
 func (s *state) clearTLB() {
 	for i := range s.tlb {
@@ -171,3 +238,7 @@ const (
 	jumpWayBit = jumpBits - 1
 	jumpWay    = 1 << jumpWayBit
 )
+
+// linkIndex is the index of link slot slot as a link's LDR takes it:
+// the slot's address is x25 + 8*linkIndex.
+func linkIndex(slot uint32) uint32 { return 2 * (linksOffset/16 + slot) }

@@ -173,14 +173,18 @@ const (
 	// within a bounded time), and the processor interprets what is
 	// refused.
 	RegionJIT
-	// BasicBlockJIT translates each basic block of the guest's code
-	// (straight-line code up to a branch) to native code once it has run
-	// four times, and runs the guest's code from those translations; the
-	// processor interprets code that has run less, and the instructions
-	// the translator leaves to it (floating-point and vector arithmetic,
-	// atomics). The guest's processor is arm64 too: most instructions are
-	// copied, with their memory accesses checked against the guest's page
-	// tables, and branches within a page go from block to block. CPU-bound
+	// BasicBlockJIT translates the guest's code to native code a block at
+	// a time once it has run four times (a block goes on past its
+	// conditional branches, up to an unconditional branch or 64
+	// instructions), and runs the guest's code from those translations;
+	// the processor interprets code that has run less, and the
+	// instructions the translator leaves to it (vector arithmetic, LSE
+	// atomics and other rare ones). The guest's processor is arm64 too:
+	// most instructions are copied, with their memory accesses checked
+	// against the guest's page tables (through a TLB, and for accesses
+	// through the registers that hold long-lived pointers, the page the
+	// access before found), and branches within a page go from block to
+	// block. CPU-bound
 	// programs run about 4 to 13 times as fast, and starting one about 1.4
 	// times. Every translation is proved safe on its machine code before
 	// it runs (each memory access through a check of the guest's page

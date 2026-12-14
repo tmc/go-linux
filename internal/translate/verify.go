@@ -27,10 +27,19 @@ import (
 //     indirect branch, or code that falls off the block's end;
 //   - a cycle that does not pass the charge of the budget at the
 //     block's start (a subtraction of at least 1 from x26 followed by a
-//     test that exits when it went negative);
+//     test that exits when it went negative), or refunds of that charge
+//     (additions to x26) that come to as much as the charge on a path;
+//   - an exit to Go Run would count wrongly at: a budget exit other than
+//     right after the test of its charge (the start's, or a metered
+//     block's meter's: one an instruction, each tested), or after a
+//     refund; a loop's exit other than right after the test of the
+//     interrupt word; a TLB miss's or a step's exit after refunds of as
+//     much as its instruction's place;
 //   - an access of host memory other than to the guest registers and
 //     TPIDR_EL0 in the state, the interrupt word through its pointer in
-//     the state, a TLB set at an index of tlbBits bits, and the guest's
+//     the state, a link slot's address (a load, of a slot below the
+//     CPU's count), a page cache (a load), a TLB set at an index of
+//     tlbBits bits, and the guest's
 //     memory through a host address formed from a TLB entry's page and
 //     the access's offset in its page (its address's bits 0-11), after
 //     that entry's tag matched the page of the access's first and last
@@ -50,8 +59,18 @@ import (
 // The stubs (stubs_unix_arm64.go) are not code of a block: they are made once, by
 // fixed code, and tested on their own.
 func verify(pc uint64, t translation, links int) error {
-	var v verifier
-	return v.check(pc, t, links)
+	return verifyAs(pc, t, links, t.metered)
+}
+
+// verifyAs is verify of a translation the CPU runs as metered or not:
+// Run's accounting of its exits follows the CPU's record, so the
+// translation must be what the record says.
+func verifyAs(pc uint64, t translation, links int, metered bool) error {
+	v := &verifier{pc: pc, t: t, words: t.words, links: links}
+	if t.metered != metered {
+		return v.fail(-1, "a translation that is not as metered as it runs")
+	}
+	return v.run()
 }
 
 // kind is what a general register holds.
@@ -73,9 +92,12 @@ const (
 	kHostAddr               // kChecked with t0's offset in its page
 	kOffset                 // t0's offset in its page (ver)
 	kCode                   // a host address in the block: ver is the word index
-	kLinks                  // the link slots' address (miscLinks)
-	kSlot                   // the address of link slot cval of kLinks
 	kLinkTarget             // what a link slot holds: a block's address, or the unlinked stub's
+	kPCTag                  // a page cache's page address (cval: the cache)
+	kPCPage                 // a page cache's host page (cval: the cache), not yet checked
+	kPCCompare              // kPCTag ^ (t0 | flags) (ver, cval, woff: flags)
+	kPCMasked               // kPCCompare masked to the page, flags and alignment (ver, cval, woff, last): 0 on a match
+	kFPState                // miscFPState: whether the guest's FPCR and FPSR are the host's
 )
 
 type value struct {
@@ -86,6 +108,8 @@ type value struct {
 	// known: a constant of MOVZ and MOVK, cval.
 	known bool
 	cval  uint64
+	// fpcr: a guest value ANDed with fpcrBits, which MSR FPCR may write.
+	fpcr bool
 }
 
 var (
@@ -105,9 +129,8 @@ var (
 	wCompare    = word(func(a *asm) { a.eorLSR(t3, t3, t2, 12) })
 	wHostAddr   = word(func(a *asm) { a.insertPageOffset(t1, t0) })
 	wOffset     = word(func(a *asm) { a.pageOffset(t2, t0) })
-	wSlot       = word(func(a *asm) { a.addReg(t0, t0, t1, 4) })
-	wSlotLoad   = word(func(a *asm) { a.ldrImm(3, t0, t0, 0) })
 	wSlotBranch = word(func(a *asm) { a.br(t0) })
+	wFPCRMask   = word(func(a *asm) { a.andW(t2, 0, fpcrBits) })
 	wIRQ        = word(func(a *asm) { a.ldrImm(2, t0, t0, 0) })
 )
 
@@ -122,8 +145,20 @@ func word(f func(*asm)) uint32 {
 // must be of a guest value), x25 the state pointer, x26 the budget, and
 // the others nothing a block may read.
 type regs struct {
-	s [4]value // t0, t1, t2, t3
+	s  [4]value // t0, t1, t2, t3
+	fp fpState
+	// refunded: the most of the block's charge a path gave back.
+	refunded int
 }
+
+// fpState is what the verifier knows of the host's FPCR and FPSR.
+type fpState uint8
+
+const (
+	fpUnknown  fpState = iota // either the host's own or the guest's
+	fpHostsOwn                // the host's own: miscFPState tested 0 (stubFPLoad may run)
+	fpGuests                  // the guest's: stubFPLoad ran, or miscFPState tested 1
+)
 
 func scratchIndex(g uint32) int {
 	switch reg(g) {
@@ -165,6 +200,14 @@ func (r *regs) set(g uint32, x value) {
 
 func (r *regs) join(o *regs) bool {
 	changed := false
+	if o.refunded > r.refunded {
+		r.refunded = o.refunded
+		changed = true
+	}
+	if r.fp != o.fp && r.fp != fpUnknown {
+		r.fp = fpUnknown
+		changed = true
+	}
 	for i := range r.s {
 		a, b := r.s[i], o.s[i]
 		if a == b {
@@ -184,39 +227,16 @@ func (r *regs) join(o *regs) bool {
 	return changed
 }
 
-type dfsFrame struct{ i, next int }
-
 type verifier struct {
-	links   int // link slots there are (CPU.links)
-	pc      uint64
-	t       translation
-	words   []uint32
-	stub    []int8     // per word: the stub a branch to a stub goes to, or -1
-	in      []regs     // the registers at each word, joined over its paths
-	has     []bool     // in holds some path's registers
-	succ    [][]int    // where control goes after each word
-	cycSucc [][]int    // succ without edges into word 0, reused by cycles
-	flat    []int      // backing storage for succ and cycSucc, reused
-	color   []uint8    // DFS colors, reused by cycles
-	stack   []dfsFrame // DFS stack, reused by cycles
-	work    []int      // worklist, reused by run
-	queued  []bool     // worklist membership, reused by run
-	edges   []edge     // step's result, reused
-}
-
-func growSlice[T any](s []T, n int) []T {
-	if cap(s) < n {
-		return make([]T, n)
-	}
-	return s[:n]
-}
-
-func (v *verifier) check(pc uint64, t translation, links int) error {
-	v.pc = pc
-	v.t = t
-	v.words = t.words
-	v.links = links
-	return v.run()
+	links int // link slots there are (CPU.nlinks)
+	pc    uint64
+	t     translation
+	words []uint32
+	stub  []int8  // per word: the stub a branch to a stub goes to, or -1
+	in    []regs  // the registers at each word, joined over its paths
+	has   []bool  // in holds some path's registers
+	succ  [][]int // where control goes after each word
+	edges []edge  // step's result, reused
 }
 
 func (v *verifier) fail(i int, format string, args ...any) error {
@@ -240,7 +260,7 @@ func (v *verifier) run() error {
 	if n < 3 {
 		return v.fail(-1, "no prologue")
 	}
-	v.stub = growSlice(v.stub, n)
+	v.stub = make([]int8, n)
 	for i := range v.stub {
 		v.stub[i] = -1
 	}
@@ -260,21 +280,19 @@ func (v *verifier) run() error {
 		return err
 	}
 	// Forward data flow from word 0.
-	v.in = growSlice(v.in, n)
-	v.has = growSlice(v.has, n)
-	clear(v.has)
+	v.in = make([]regs, n)
+	v.has = make([]bool, n)
 	for k := range v.in[0].s {
 		v.in[0].s[k] = unknown
 	}
 	v.has[0] = true
-	v.work = append(v.work[:0], 0)
-	v.queued = growSlice(v.queued, n)
-	clear(v.queued)
-	v.queued[0] = true
-	for len(v.work) > 0 {
-		i := v.work[len(v.work)-1]
-		v.work = v.work[:len(v.work)-1]
-		v.queued[i] = false
+	work := []int{0}
+	queued := make([]bool, n)
+	queued[0] = true
+	for len(work) > 0 {
+		i := work[len(work)-1]
+		work = work[:len(work)-1]
+		queued[i] = false
 		outs, err := v.step(i, v.in[i])
 		if err != nil {
 			return err
@@ -289,9 +307,9 @@ func (v *verifier) run() error {
 			} else if !v.in[o.to].join(&o.r) {
 				continue
 			}
-			if !v.queued[o.to] {
-				v.queued[o.to] = true
-				v.work = append(v.work, o.to)
+			if !queued[o.to] {
+				queued[o.to] = true
+				work = append(work, o.to)
 			}
 		}
 	}
@@ -303,7 +321,11 @@ func (v *verifier) prologue() error {
 	w := v.words
 	// SUB x26, x26, #n, unshifted, n the block's instructions (Run gives
 	// back what was not retired from that count)
-	if w[0]&0xffc003ff != 0xd1000000|uint32(regBudget)<<5|uint32(regBudget) || int(bits(w[0], 21, 10)) != v.t.n || v.t.n == 0 {
+	charge := v.t.n
+	if v.t.metered {
+		charge = 1 // the first instruction's meter
+	}
+	if w[0]&0xffc003ff != 0xd1000000|uint32(regBudget)<<5|uint32(regBudget) || int(bits(w[0], 21, 10)) != charge || v.t.n == 0 {
 		return v.fail(0, "no charge of the block's instructions at the start")
 	}
 	if w[1]&0xfff8001f != 0xb7f80000|uint32(regBudget) {
@@ -312,7 +334,7 @@ func (v *verifier) prologue() error {
 	// The test's branch goes to the budget's exit: ADR x17 of the block's
 	// start, then B stubBudget.
 	t := 1 + int(sext(uint64(bits(w[1], 18, 5)), 14))
-	if a, ok := v.adrTarget(t, t1); t < 2 || t+1 >= len(w) || !ok || a != 0 || int(v.stub[t+1]) != stubBudget {
+	if a, ok := v.adrTarget(t, t1); t <= 2 || t+1 >= len(w) || !ok || a != 0 || int(v.stub[t+1]) != stubBudget {
 		return v.fail(1, "the test of the budget does not branch to the budget's exit")
 	}
 	return nil
@@ -323,11 +345,9 @@ func (v *verifier) prologue() error {
 func (v *verifier) cycles() error {
 	n := len(v.words)
 	// A word has at most two successors: two words of flat each.
-	v.succ = growSlice(v.succ, n)
-	v.cycSucc = growSlice(v.cycSucc, n)
-	v.flat = growSlice(v.flat, 4*n)
-	succ := v.cycSucc
-	flat := v.flat
+	v.succ = make([][]int, n)
+	succ := make([][]int, n)
+	flat := make([]int, 4*n)
 	for i := range v.words {
 		ts, err := v.targets(i, flat[2*i:2*i:2*i+2])
 		if err != nil {
@@ -346,17 +366,16 @@ func (v *verifier) cycles() error {
 		grey
 		black
 	)
-	v.color = growSlice(v.color, n)
-	clear(v.color)
-	color := v.color
+	color := make([]uint8, n)
 	// An iterative depth-first search: a stack of (word, next successor).
-	stack := v.stack[:0]
+	type frame struct{ i, next int }
+	var stack []frame
 	for root := range n {
 		if color[root] != white {
 			continue
 		}
 		color[root] = grey
-		stack = append(stack[:0], dfsFrame{root, 0})
+		stack = append(stack[:0], frame{root, 0})
 		for len(stack) > 0 {
 			f := &stack[len(stack)-1]
 			if f.next == len(succ[f.i]) {
@@ -368,15 +387,13 @@ func (v *verifier) cycles() error {
 			f.next++
 			switch color[s] {
 			case grey:
-				v.stack = stack[:0]
 				return v.fail(f.i, "a cycle that does not pass the charge of the budget")
 			case white:
 				color[s] = grey
-				stack = append(stack, dfsFrame{s, 0})
+				stack = append(stack, frame{s, 0})
 			}
 		}
 	}
-	v.stack = stack[:0]
 	return nil
 }
 
@@ -392,6 +409,7 @@ func (v *verifier) sites() error {
 	if len(s) > 255 {
 		return v.fail(-1, "%d accesses", len(s))
 	}
+	meters := 0
 	for k, x := range s {
 		if int(x&0xff) >= v.t.n {
 			return v.fail(int(x>>8), "an access of instruction %d of %d", x&0xff, v.t.n)
@@ -399,8 +417,71 @@ func (v *verifier) sites() error {
 		if k > 0 && x>>8 <= s[k-1]>>8 {
 			return v.fail(int(x>>8), "accesses out of the order of their words")
 		}
+		if w := int(x >> 8); v.t.metered && w < len(v.words) && v.words[w] == wMeter {
+			// A meter: one an instruction, in their order, each
+			// followed by its test of the budget.
+			if int(x&0xff) != meters {
+				return v.fail(w, "the meter of instruction %d where %d's is due", x&0xff, meters)
+			}
+			if w+1 >= len(v.words) || v.words[w+1]&0xfff8001f != 0xb7f80000|uint32(regBudget) {
+				return v.fail(w, "a meter without its test of the budget")
+			}
+			meters++
+		}
+	}
+	if v.t.metered && meters != v.t.n {
+		return v.fail(-1, "%d meters for %d instructions", meters, v.t.n)
 	}
 	return nil
+}
+
+// siteInstr is the instruction of site w (isSite).
+func (v *verifier) siteInstr(w int) int {
+	k, _ := slices.BinarySearchFunc(v.t.sites, w, func(s uint32, w int) int { return cmp.Compare(int(s>>8), w) })
+	return int(v.t.sites[k] & 0xff)
+}
+
+// wMeter is a metered block's charge of an instruction (translate.go,
+// meter), followed by a test of the budget.
+var wMeter = word(func(a *asm) { a.subImm(regBudget, regBudget, 1) })
+
+// isMeter reports whether word w is a meter of a metered block: a site
+// (of its instruction) that is wMeter.
+func (v *verifier) isMeter(w int) bool {
+	return v.t.metered && w >= 0 && w < len(v.words) && v.words[w] == wMeter && v.isSite(w)
+}
+
+// exitFrom checks an exit's branch at word i: reached from word i-1
+// only, an ADR of x17 to word target, itself reached from one word only,
+// as that word's branch target (never its fall-through), which it
+// returns.
+func (v *verifier) exitFrom(i, target int) (int, bool) {
+	if i < 1 || !v.onlyFrom(i, i-1) {
+		return -1, false
+	}
+	if t, ok := v.adrTarget(i-1, t1); !ok || t != target {
+		return -1, false
+	}
+	from := -1
+	for j, ts := range v.succ {
+		if slices.Contains(ts, i-1) {
+			if from >= 0 {
+				return -1, false
+			}
+			from = j
+		}
+	}
+	return from, from >= 0 && from+1 != i-1
+}
+
+// onlyFrom reports whether word w is reached from word from only.
+func (v *verifier) onlyFrom(w, from int) bool {
+	for j, ts := range v.succ {
+		if j != from && slices.Contains(ts, w) {
+			return false
+		}
+	}
+	return true
 }
 
 // isSite reports whether word w is an access sites lists (in the
@@ -445,7 +526,25 @@ func (v *verifier) targets(i int, buf []int) ([]int, error) {
 	}
 	switch {
 	case w&0xfc000000 == 0x14000000: // B
-		if v.stub[i] != -1 {
+		switch int(v.stub[i]) {
+		case -1:
+		case stubFPLoad:
+			// Returns to where x17 points: the ADR right before it.
+			t, ok := v.adrTarget(i-1, t1)
+			if !ok {
+				return nil, v.fail(i, "a call of stubFPLoad without its return address right before it")
+			}
+			return append(buf, t), in(t)
+		case stubPageCache, stubPageCache + 1, stubPageCache + 2, stubPageCache + 3, stubPageCache + 4, stubPageCache + 5,
+			stubPageCache + 6, stubPageCache + 7, stubPageCache + 8, stubPageCache + 9, stubPageCache + 10, stubPageCache + 11:
+			// Returns to where x17 points (the ADR right before it), or
+			// exits as a TLB miss there.
+			t, ok := v.adrTarget(i-1, t1)
+			if !ok {
+				return nil, v.fail(i, "a call of stubPageCache without its return address right before it")
+			}
+			return append(buf, t), in(t)
+		default:
 			return nil, nil
 		}
 		t := i + int(sext(uint64(w&0x3ffffff), 26))
@@ -508,11 +607,89 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 			}
 			return nil, nil
 		case stubBudget, stubLoopIRQ:
-			// They exit with x17, the block's host address.
-			if x := r.get(uint32(t1)); x.k != kCode || x.ver != 0 {
+			// They exit with x17, the block's host address (a metered
+			// block's budget exits with its meter's), right after the
+			// test they are the exit of: a budget exit after the test of
+			// its charge (the prologue's, or its meter's), a loop's after
+			// the test of the interrupt word. Run gives back the charge
+			// at a budget exit (a metered block's: its meter's 1), so no
+			// path there may have given back some already.
+			x := r.get(uint32(t1))
+			meter := stub == stubBudget && v.t.metered && v.isMeter(int(x.ver))
+			// A metered block's budget exit names a meter (Run looks its
+			// instruction up), even word 0's.
+			if x.k != kCode || x.ver != 0 && !meter || stub == stubBudget && v.t.metered && !meter {
 				return nil, v.fail(i, "a block's exit without the block's address")
 			}
+			from, ok := v.exitFrom(i, int(x.ver))
+			switch {
+			case !ok:
+				return nil, v.fail(i, "an exit not right after its address and its test")
+			case stub == stubLoopIRQ && (v.words[from]&0xff00001f != 0x35000000|uint32(t0) || r.get(uint32(t0)).k != kIRQ):
+				return nil, v.fail(i, "a loop's exit not after the test of the interrupt word")
+			case stub == stubBudget && from != int(x.ver)+1:
+				return nil, v.fail(i, "a budget exit that is not its charge's test's")
+			case stub == stubBudget && r.refunded != 0:
+				return nil, v.fail(i, "an exit Run gives the charge back at, after a refund")
+			}
 			return nil, nil
+		case stubStep:
+			// It exits for Go to run instruction k, with x17 the address
+			// of its own ADR right before, a site of k: Run gives back the
+			// charge from k on, as at a TLB miss (the site names the
+			// instruction, as an access's does), and Go then runs k, so
+			// that the exit always makes progress.
+			x := r.get(uint32(t1))
+			if t, ok := v.adrTarget(i-1, t1); x.k != kCode || int(x.ver) != i-1 || !ok || t != i-1 || !v.isSite(i-1) || !v.onlyFrom(i, i-1) {
+				return nil, v.fail(i, "a step's exit without its site's address right before it")
+			}
+			if k := v.siteInstr(i - 1); r.refunded != 0 && r.refunded >= k {
+				return nil, v.fail(i, "a step's exit after refunds of as much as its instruction's place")
+			}
+			return nil, nil
+		case stubFPLoad:
+			// It returns to x17 (the ADR right before, whose target
+			// targets gave as this word's successor) with the guest's
+			// FPCR and FPSR in the host's, and x16, x24, x27 and x17
+			// holding nothing. It saves the host's own first, so they
+			// must be the host's own.
+			if x := r.get(uint32(t1)); x.k != kCode || len(ts) != 1 || int(x.ver) != ts[0] {
+				return nil, v.fail(i, "a call of stubFPLoad without its return address")
+			}
+			if r.fp != fpHostsOwn {
+				return nil, v.fail(i, "a call of stubFPLoad where the FP state may be loaded")
+			}
+			for _, g := range []reg{t0, t1, t2, t3} {
+				r.set(uint32(g), unknown)
+			}
+			r.fp = fpGuests
+			return all(r), nil
+		case stubPageCache, stubPageCache + 1, stubPageCache + 2, stubPageCache + 3, stubPageCache + 4, stubPageCache + 5,
+			stubPageCache + 6, stubPageCache + 7, stubPageCache + 8, stubPageCache + 9, stubPageCache + 10, stubPageCache + 11:
+			// It checks the TLB for an access of its bytes at t0 (a store
+			// for the odd ones), fills page cache t3 and returns to x17
+			// (the ADR right before, an access's site) with x17 t0's page,
+			// checked; or exits as a TLB miss at that site, where Run gives
+			// back the charge from its instruction on.
+			x, a, c := r.get(uint32(t1)), r.get(uint32(t0)), r.get(uint32(t3))
+			if x.k != kCode || len(ts) != 1 || int(x.ver) != ts[0] || !v.isSite(ts[0]) {
+				return nil, v.fail(i, "a call of stubPageCache without its access's site to return to")
+			}
+			if a.k != kGuest || a.ver < 0 || c.k != kGuest || !c.known || c.cval >= uint64(len(pageCacheSlots)) {
+				return nil, v.fail(i, "a call of stubPageCache without an access's address and a page cache")
+			}
+			if k := v.siteInstr(ts[0]); r.refunded != 0 && r.refunded >= k {
+				return nil, v.fail(i, "a call of stubPageCache after refunds of as much as its instruction's place")
+			}
+			write := (stub-stubPageCache)&1 == 1
+			woff := int16(tlbOffset)
+			if write {
+				woff += 16
+			}
+			r.set(uint32(t1), value{k: kChecked, ver: a.ver, last: int32(1)<<((stub-stubPageCache)/2) - 1, woff: woff})
+			r.set(uint32(t2), unknown)
+			r.set(uint32(t3), unknown)
+			return all(r), nil
 		case stubMiss:
 			// It exits with x17, the host address of the access whose
 			// second way's check (the CBZ before the ADR) missed.
@@ -522,6 +699,12 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 			}
 			if i < 2 || v.words[i-2]&0xff00001f != 0xb4000000|uint32(t3) || i-2+int(sext(uint64(bits(v.words[i-2], 23, 5)), 19)) != int(x.ver) {
 				return nil, v.fail(i, "a TLB miss's exit naming another access than its check's")
+			}
+			// Run gives back the charge from instruction k on (a metered
+			// block's: k's 1): with refunds of skipped instructions,
+			// which come before k, less than the charge in all.
+			if k := v.siteInstr(int(x.ver)); r.refunded != 0 && r.refunded >= k {
+				return nil, v.fail(i, "a TLB miss's exit after refunds of as much as its instruction's place")
 			}
 			return nil, nil
 		default:
@@ -538,6 +721,25 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 			return all(r), nil
 		case g == uint32(t0) && w>>31 == 0 && x.k == kIRQ: // the interrupt check
 			return all(r), nil
+		case g == uint32(t0) && w>>31 == 1 && x.k == kFPState && w&0x01000000 == 0: // CBZ: FP state not loaded
+			// Falling through, it is; branching, it is not.
+			loaded, own := r, r
+			loaded.fp, own.fp = fpGuests, fpHostsOwn
+			v.edges = append(v.edges[:0], edge{ts[0], loaded}, edge{ts[1], own})
+			return v.edges, nil
+		case g == uint32(t3) && w>>31 == 1 && x.k == kPCMasked && w&0x01000000 != 0: // a page cache's check: CBNZ
+			// Falling through, t0's page is the cache's: t1, its host
+			// page, is checked as a TLB entry's would be.
+			match := r
+			if p := r.get(uint32(t1)); p.k == kPCPage && p.cval == x.cval {
+				woff := int16(tlbOffset)
+				if x.woff&pageCacheWritable != 0 {
+					woff += 16
+				}
+				match.set(uint32(t1), value{k: kChecked, ver: x.ver, last: x.last, woff: woff})
+			}
+			v.edges = append(v.edges[:0], edge{ts[0], match}, edge{ts[1], r})
+			return v.edges, nil
 		case g == uint32(t3) && w>>31 == 1 && x.k == kCompare && w&0x01000000 != 0: // a TLB tag check: CBNZ
 			// Falling through, the tag matched: t1's page is checked.
 			match := r
@@ -559,6 +761,14 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 	case w&0x7e000000 == 0x36000000: // TBZ / TBNZ
 		g := w & 31
 		if g == uint32(regBudget) && r.get(uint32(g)).k == kBudget {
+			// The test after a charge (word 0's, or a meter's), to its
+			// exit: on a negative budget, an ADR of x17 to the charge
+			// and B stubBudget, out of line (never its fall-through, so
+			// that a budget that is not negative goes on).
+			t := i + int(sext(uint64(bits(w, 18, 5)), 14))
+			if a, ok := v.adrTarget(t, t1); w&0xfff80000 != 0xb7f80000 || i != 1 && !v.isMeter(i-1) || t <= i+1 || !ok || a != i-1 || t+1 >= len(v.words) || int(v.stub[t+1]) != stubBudget {
+				return nil, v.fail(i, "a test of the budget other than a charge's, to its exit")
+			}
 			return all(r), nil
 		}
 		if isGuest(g) && !forbidden(g) && (writable(g) || g == 31) {
@@ -567,8 +777,26 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		return nil, v.fail(i, "a test-and-branch on a register that is no guest value")
 	}
 
-	// The budget: charged once, at the start (prologue).
+	// The budget: charged once, at the start (prologue), anew on each
+	// pass.
 	if i == 0 {
+		r.refunded = 0
+		return all(r), nil
+	}
+	// The charge of an instruction of a metered block (translate.go,
+	// meter): more of the budget used, never less.
+	if v.isMeter(i) {
+		return all(r), nil
+	}
+	// A refund of the charge of instructions a branch skips
+	// (translate.go, sideExit): in all less than the charge on any path,
+	// so that a pass through the block's start costs at least 1.
+	if w&0xffc003ff == 0x91000000|uint32(regBudget)<<5|uint32(regBudget) {
+		m := int(bits(w, 21, 10))
+		if v.t.metered || m < 1 || r.refunded+m >= v.t.n {
+			return nil, v.fail(i, "a refund of the budget of as much as its charge")
+		}
+		r.refunded += m
 		return all(r), nil
 	}
 
@@ -586,6 +814,9 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 	// MOVZ / MOVK.
 	if w&0xff800000 == 0xd2800000 || w&0xff800000 == 0xf2800000 {
 		d := w & 31
+		if d == 31 { // into XZR: nothing
+			return all(r), nil
+		}
 		if !writable(d) {
 			return nil, v.fail(i, "a move into a register blocks may not write")
 		}
@@ -620,6 +851,23 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		return e, err
 	}
 
+	// The steps of a page cache's check.
+	if e, ok, err := v.pageCacheStep(i, r, all); ok || err != nil {
+		return e, err
+	}
+
+	// A link's load of its slot (translate.go, linkRef): a slot of a
+	// number below the CPU's count of slots, whose content the CPU and
+	// the unlinked stub keep.
+	if w == wLinkLoad {
+		n := r.get(uint32(t1))
+		if !n.known || n.cval%2 != 0 || n.cval < uint64(linkIndex(0)) || n.cval >= uint64(linkIndex(uint32(min(v.links, maxLinks)))) {
+			return nil, v.fail(i, "a link slot of no number the CPU has")
+		}
+		r.set(uint32(t0), value{k: kLinkTarget, ver: -1, last: -1, known: true, cval: n.cval})
+		return all(r), nil
+	}
+
 	// Accesses of the state: a load or store with x25 as its base.
 	if w&0x0a000000 == 0x08000000 && bits(w, 9, 5) == uint32(regS) {
 		return v.stateAccess(i, r, all)
@@ -641,30 +889,54 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		return all(r), nil
 	}
 
+	// An instruction that depends on FPCR or sets FPSR runs only with the
+	// guest's in the host's (stubFPLoad ran on every path here).
+	if fpEnvWord(w) && r.fp != fpGuests {
+		return nil, v.fail(i, "a floating-point instruction without the guest's FPCR and FPSR")
+	}
+
+	// FPCR and FPSR: the guest's are the host's once stubFPLoad ran. FPCR is written only with the bits
+	// kwemu keeps: none enables a trap of the host's.
+	if w&0xffffffc0 == 0xd53b4400 { // MRS Xt, FPCR / FPSR
+		d := w & 31
+		if !writable(d) {
+			return nil, v.fail(i, "MRS into a register blocks may not write")
+		}
+		x := guest
+		if d == uint32(t0) {
+			x.ver = int32(i)
+		}
+		r.set(d, x)
+		return all(r), nil
+	}
+	if w&0xfffffc1f == wFPCRMask&^(31<<5) { // AND w24, Wn, #fpcrBits
+		if n := bits(w, 9, 5); !isGuest(n) || forbidden(n) {
+			return nil, v.fail(i, "FPCR's bits of a value that is no guest value")
+		}
+		r.set(uint32(t2), value{k: kGuest, ver: -1, last: -1, fpcr: true})
+		return all(r), nil
+	}
+	if w&0xffffffe0 == 0xd51b4400 { // MSR FPCR, Xt
+		if x := r.get(w & 31); w&31 != uint32(t2) || !x.fpcr {
+			return nil, v.fail(i, "MSR FPCR of a value with bits other than FPCR's")
+		}
+		return all(r), nil
+	}
+	if w&0xffffffe0 == 0xd51b4420 { // MSR FPSR, Xt
+		if !isGuest(w&31) || forbidden(w&31) {
+			return nil, v.fail(i, "MSR FPSR of a value that is no guest value")
+		}
+		return all(r), nil
+	}
+
 	// Accesses of the guest's memory.
 	if e, ok, err := v.guestAccess(i, r, all); ok || err != nil {
 		return e, err
 	}
 
-	// An exit through a link slot (translate.go, linkRef). Its ADD is
-	// also a copied guest ADD when x16 holds no link slots' address.
-	switch {
-	case w == wSlot && r.get(uint32(t0)).k == kLinks:
-		n := r.get(uint32(t1))
-		if !n.known || n.cval >= uint64(v.links) {
-			return nil, v.fail(i, "a link slot of no number the CPU has")
-		}
-		r.set(uint32(t0), value{k: kSlot, ver: -1, last: -1, known: true, cval: n.cval})
-		return all(r), nil
-	case w == wSlotLoad:
-		x := r.get(uint32(t0))
-		if x.k != kSlot {
-			return nil, v.fail(i, "a load of a link slot at no slot")
-		}
-		r.set(uint32(t0), value{k: kLinkTarget, ver: -1, last: -1, known: true, cval: x.cval})
-		return all(r), nil
-	case w == wSlotBranch:
-		// The unlinked stub takes x17 as the slot's number.
+	// An exit through a link slot (translate.go, linkRef).
+	if w == wSlotBranch {
+		// The unlinked stub takes x17 as the slot's linkIndex.
 		x, n := r.get(uint32(t0)), r.get(uint32(t1))
 		if x.k != kLinkTarget || !n.known || n.cval != x.cval {
 			return nil, v.fail(i, "an indirect branch that is no link slot's")
@@ -725,7 +997,8 @@ func (v *verifier) stateAccess(i int, r regs, all func(regs) []edge) ([]edge, er
 		return nil, v.fail(i, "an access of the state that is not a 64-bit load or store")
 	}
 	guestSlot := off >= slot(0) && off <= slot(guestSP) && off%8 == 0
-	tpidr := off == 8*miscTPIDR
+	// TPIDR_EL0 and the exclusive monitor hold guest values.
+	tpidr := off == 8*miscTPIDR || off == 8*miscResvAddr || off == 8*miscResvSize
 	switch {
 	case load && (guestSlot || tpidr):
 		if !isHome(t) && !isScratch(t) {
@@ -736,11 +1009,11 @@ func (v *verifier) stateAccess(i int, r regs, all func(regs) []edge) ([]edge, er
 			x.ver = int32(i)
 		}
 		r.set(t, x)
-	case load && off == 8*miscLinks:
+	case load && off == 8*miscFPState:
 		if t != uint32(t0) {
-			return nil, v.fail(i, "the link slots' address loaded into x%d", t)
+			return nil, v.fail(i, "the FP state's word loaded into x%d", t)
 		}
-		r.set(t, value{k: kLinks, ver: -1, last: -1})
+		r.set(t, value{k: kFPState, ver: -1, last: -1})
 	case load && off == 8*miscIRQ:
 		if t != uint32(t0) {
 			return nil, v.fail(i, "the interrupt word's pointer loaded into x%d", t)
@@ -822,6 +1095,79 @@ func (v *verifier) tlbStep(i int, r regs, all func(regs) []edge) ([]edge, bool, 
 		return all(r), true, nil
 	}
 	return nil, false, nil
+}
+
+// Marks on guest values the page caches' steps make (value.woff).
+const (
+	markKey = 0x1000 // t0 | flags (pageCache): the key to compare
+)
+
+// The words of a page cache's steps (translate.go, pageCache), and the
+// flags and bytes of its mask.
+var (
+	wPCCompare = word(func(a *asm) { a.eorLSR(t3, t3, t2, 0) })
+	wPCKey     = map[uint32]uint64{}
+	wPCMask    = map[uint32][2]uint64{} // flags, bytes
+)
+
+func init() {
+	for _, f := range []uint64{pageCacheValid, pageCacheValid | pageCacheWritable} {
+		wPCKey[word(func(a *asm) { a.orrImm(t2, t0, f) })] = f
+		for n := uint64(1); n <= 32; n *= 2 {
+			wPCMask[word(func(a *asm) { a.andImm(t3, t3, ^uint64(0xfff)|f|(n-1)) })] = [2]uint64{f, n}
+		}
+	}
+}
+
+// pageCacheStep checks the steps of a page cache's check (translate.go,
+// pageCache); ok is false for an instruction that is none of them. A
+// cache's host page counts as checked for t0 once its page address,
+// with pageCacheValid (and pageCacheWritable for a store), matched t0's
+// page and t0 was aligned to the access's bytes. Only stubPageCache
+// fills a cache, with a TLB entry's page and its page address (and Go
+// empties them as it empties TLB entries): it holds what a TLB entry
+// held. Where the processor
+// speculates past a mispredicted check, the page is one a cache held: a
+// page of the guest's memory, or 0.
+func (v *verifier) pageCacheStep(i int, r regs, all func(regs) []edge) ([]edge, bool, error) {
+	w := v.words[i]
+	slot := func() (int, bool) { // an LDP of t3, t1 at [x25, #off]: the cache
+		if w&0xffc07fff != 0xa9400000|uint32(t1)<<10|uint32(regS)<<5|uint32(t3) {
+			return 0, false
+		}
+		off := int(sext(uint64(bits(w, 21, 15)), 7)) * 8
+		s := (off - pageCacheOffset) / 16
+		if off < pageCacheOffset || (off-pageCacheOffset)%16 != 0 || s >= len(pageCacheSlots) {
+			return 0, false
+		}
+		return s, true
+	}
+	x0, x3 := r.get(uint32(t0)), r.get(uint32(t3))
+	if s, ok := slot(); ok {
+		r.set(uint32(t3), value{k: kPCTag, ver: -1, last: -1, cval: uint64(s)})
+		r.set(uint32(t1), value{k: kPCPage, ver: -1, last: -1, cval: uint64(s)})
+		return all(r), true, nil
+	}
+	switch {
+	case wPCKey[w] != 0 && x0.k == kGuest && x0.ver >= 0:
+		r.set(uint32(t2), value{k: kGuest, ver: x0.ver, last: -1, woff: int16(markKey | wPCKey[w])})
+	case w == wPCCompare && x3.k == kPCTag:
+		k := r.get(uint32(t2))
+		if k.k != kGuest || k.woff&markKey == 0 || k.ver < 0 {
+			return nil, true, v.fail(i, "a page cache compared with no access's address")
+		}
+		r.set(uint32(t3), value{k: kPCCompare, ver: k.ver, last: -1, cval: x3.cval, woff: k.woff &^ markKey})
+	case wPCMask[w] != [2]uint64{} && x3.k == kPCCompare:
+		m := wPCMask[w]
+		if uint64(x3.woff) != m[0] {
+			return nil, true, v.fail(i, "a page cache's check of other flags than its key's")
+		}
+		x3.k, x3.last = kPCMasked, int32(m[1]-1)
+		r.set(uint32(t3), x3)
+	default:
+		return nil, false, nil
+	}
+	return all(r), true, nil
 }
 
 // guestAccess checks a load or store of the guest's memory; ok is false

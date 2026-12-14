@@ -187,13 +187,13 @@ func TestLinkedBlocks(t *testing.T) {
 	}
 	unlinked := uint64(m.cpu.arena.stubs[stubUnlinked])
 	linked := 0
-	for i := 0; i < len(m.cpu.links); i += 2 {
-		if m.cpu.links[i] != unlinked {
+	for i := range m.cpu.nlinks {
+		if m.cpu.st.links[i][0] != unlinked {
 			linked++
 		}
 	}
 	if linked < 2 {
-		t.Errorf("%d of %d link slots linked", linked, len(m.cpu.links)/2)
+		t.Errorf("%d of %d link slots linked", linked, m.cpu.nlinks)
 	}
 	if st := m.cpu.Stats(); st.Lookups > 10 {
 		t.Errorf("%d returns to Go for a block: the loop did not run linked", st.Lookups)
@@ -253,7 +253,7 @@ func TestLinkToAReplacedBlock(t *testing.T) {
 			t.Fatalf("event %d, x0 %d, x1 %#x; want a system call with x0 1, x1 0x1234", ev, m.reg(0), m.reg(1))
 		}
 	}
-	if unlinked := uint64(m.cpu.arena.stubs[stubUnlinked]); m.cpu.links[0] == unlinked {
+	if unlinked := uint64(m.cpu.arena.stubs[stubUnlinked]); m.cpu.st.links[0][0] == unlinked {
 		t.Fatal("the block at va is not linked")
 	}
 	// Another page at va: the block at va+8 is translated again from it.
@@ -407,9 +407,6 @@ func (m *machine) linear(va uint64) (uint64, bool) {
 		}
 	}
 }
-
-// evFault is KW_EV_FAULT, what a stand-in kwemu returns for a fault.
-const evFault = 2
 
 // kwemuStoresAndNops stands in for kwemu where a test needs it to run
 // STR Wt, [Xn, #imm], MOVZ Xd, #imm, NOP, IC IVAU (nothing to do: it has
@@ -960,5 +957,450 @@ func TestPhysBaseOffAPageBoundary(t *testing.T) {
 	}
 	if st := m.cpu.Stats(); st.Translated != 0 {
 		t.Errorf("%d blocks translated from a page off its boundary", st.Translated)
+	}
+}
+
+// An exclusive store to a page it may not write (copy on write) after an
+// exclusive load of it raises the write fault, translated or not, rather
+// than failing for ever: kwemu, whose own monitor is closed, would not
+// try the store.
+func TestExclusiveStoreFaults(t *testing.T) {
+	for _, hot := range []bool{false, true} {
+		m := newMachine(t)
+		const va, data = 0x400000, 0x600000
+		code, d := m.page(), m.page()
+		m.put(code, 0xc85f7c01, 0xc8027c01, 0xd4000001) // ldxr x1, [x0]; stxr w2, x1, [x0]; svc #0
+		m.mapPage(va, code, pteR|pteX)
+		m.mapPage(data, d, pteR) // read only
+		if hot {
+			m.hot(va)
+		}
+		le := binary.LittleEndian
+		le.PutUint64(m.mem[testRegs:], data)
+		le.PutUint64(m.mem[testRegs+regsPC:], va)
+		le.PutUint64(m.mem[testCPU+cpuBudget:], 100)
+		ev := m.cpu.Run(m.mem, testCPU, testRegs, func() uint32 {
+			t.Fatalf("hot %v: kwemu asked at %#x", hot, le.Uint64(m.mem[testRegs+regsPC:]))
+			return 0
+		}, func() {})
+		access, addr, pc := le.Uint32(m.mem[testCPU+cpuEvAccess:]), le.Uint64(m.mem[testCPU+cpuEvAddr:]), le.Uint64(m.mem[testRegs+regsPC:])
+		if ev != evFault || access != accWrite || addr != data || pc != va+4 {
+			t.Errorf("hot %v: event %d, access %d, address %#x, pc %#x; want a write fault at %#x, pc %#x", hot, ev, access, addr, pc, uint64(data), uint64(va+4))
+		}
+	}
+}
+
+// An exclusive access translated code leaves to Go (an LDXP of Rt = Rt2,
+// an address not aligned) costs the budget and the instruction count
+// only what retired: its block gives its whole charge back. (The
+// stand-in kwemu counts no instructions: the count is translated code's
+// and Go's.)
+func TestExclusiveStepCharge(t *testing.T) {
+	le := binary.LittleEndian
+	for _, c := range []struct {
+		name     string
+		insn     uint32
+		addr     uint64 // x0's offset in the data page
+		kwemu    bool   // kwemu raises KW_EV_MISALIGNED at it
+		wantLeft uint64
+		wantN    [2]uint64 // cold, hot
+	}{
+		{"ldxp x1, x1", 0xc87f0401, 0, false, 94, [2]uint64{1, 2}},
+		{"ldxr x1 not aligned", 0xc85f7c01, 4, true, 99, [2]uint64{0, 1}},
+	} {
+		for _, hot := range []bool{false, true} {
+			m := newMachine(t)
+			const va, data = 0x400000, 0x600000
+			code, d := m.page(), m.page()
+			m.put(code, 0xd503201f, c.insn, 0xd503201f, 0xd503201f, 0xd503201f, 0xd4000001) // nop; insn; nop x3; svc
+			m.mapPage(va, code, pteR|pteX)
+			m.mapPage(data, d, pteR|pteW)
+			if hot {
+				m.hot(va)
+				m.hot(va + 4)
+			}
+			le.PutUint64(m.mem[testRegs:], data+c.addr)
+			le.PutUint64(m.mem[testRegs+regsPC:], va)
+			le.PutUint64(m.mem[testCPU+cpuBudget:], 100)
+			kwemu := m.kwemuStoresAndNops
+			if c.kwemu {
+				kwemu = func() uint32 {
+					if le.Uint64(m.mem[testRegs+regsPC:]) != va+4 {
+						return m.kwemuStoresAndNops()
+					}
+					return 5 // KW_EV_MISALIGNED: nothing retired
+				}
+			}
+			m.cpu.Run(m.mem, testCPU, testRegs, kwemu, func() {})
+			left, n := le.Uint64(m.mem[testCPU+cpuBudget:]), le.Uint64(m.mem[testCPU+cpuICount:])
+			wantN := c.wantN[0]
+			if hot {
+				wantN = c.wantN[1]
+			}
+			if left != c.wantLeft || n != wantN {
+				t.Errorf("%s, hot %v: budget left %d, instructions %d; want %d, %d", c.name, hot, left, n, c.wantLeft, wantN)
+			}
+		}
+	}
+}
+
+// Where the budget ends inside a translated block, its metered
+// translation retires exactly the budget: KW_EV_BUDGET at the right pc,
+// with the instruction count right, and no instruction left to kwemu.
+func TestMeteredBlockEndsTheBudgetExactly(t *testing.T) {
+	le := binary.LittleEndian
+	const va = 0x400000
+	for budget := uint64(1); budget <= 9; budget++ {
+		m := newMachine(t)
+		code := m.page()
+		var words []uint32
+		for range 9 {
+			words = append(words, 0xd503201f) // nop
+		}
+		m.put(code, append(words, 0xd4000001)...) // svc #0
+		m.mapPage(va, code, pteR|pteX)
+		m.hot(va)
+		le.PutUint64(m.mem[testRegs+regsPC:], va)
+		le.PutUint64(m.mem[testCPU+cpuBudget:], budget)
+		ev := m.cpu.Run(m.mem, testCPU, testRegs, func() uint32 {
+			t.Fatalf("budget %d: kwemu asked at %#x", budget, le.Uint64(m.mem[testRegs+regsPC:]))
+			return 0
+		}, func() {})
+		pc, left, n := le.Uint64(m.mem[testRegs+regsPC:]), le.Uint64(m.mem[testCPU+cpuBudget:]), le.Uint64(m.mem[testCPU+cpuICount:])
+		if ev != evBudget || pc != va+4*budget || left != 0 || n != budget {
+			t.Errorf("budget %d: event %d, pc %#x, budget left %d, instructions %d; want %d, %#x, 0, %d", budget, ev, pc, left, n, evBudget, uint64(va+4*budget), budget)
+		}
+	}
+}
+
+// The same where the budget ends in a block reached through a link.
+func TestMeteredBlockEndsTheBudgetExactlyAfterALink(t *testing.T) {
+	le := binary.LittleEndian
+	const va = 0x400000
+	for budget := uint64(3); budget <= 11; budget++ {
+		m := newMachine(t)
+		code := m.page()
+		words := []uint32{0xd503201f, 0x14000002, 0xd503201f} // nop; b .+8; (nop)
+		for range 9 {
+			words = append(words, 0xd503201f) // nop
+		}
+		m.put(code, append(words, 0xd4000001)...) // svc #0
+		m.mapPage(va, code, pteR|pteX)
+		m.hot(va)
+		m.hot(va + 12)
+		if ev := m.run(va); ev != evSyscall { // translates both and links them
+			t.Fatalf("event %d", ev)
+		}
+		le.PutUint64(m.mem[testCPU+cpuICount:], 0)
+		le.PutUint64(m.mem[testRegs+regsPC:], va)
+		le.PutUint64(m.mem[testCPU+cpuBudget:], budget)
+		ev := m.cpu.Run(m.mem, testCPU, testRegs, func() uint32 {
+			t.Fatalf("budget %d: kwemu asked at %#x", budget, le.Uint64(m.mem[testRegs+regsPC:]))
+			return 0
+		}, func() {})
+		want := uint64(va + 12 + 4*(budget-2))
+		pc, left, n := le.Uint64(m.mem[testRegs+regsPC:]), le.Uint64(m.mem[testCPU+cpuBudget:]), le.Uint64(m.mem[testCPU+cpuICount:])
+		if ev != evBudget || pc != want || left != 0 || n != budget {
+			t.Errorf("budget %d: event %d, pc %#x, budget left %d, instructions %d; want %d, %#x, 0, %d", budget, ev, pc, left, n, evBudget, want, budget)
+		}
+	}
+}
+
+// A block goes on past its conditional branches: taken ones, in the
+// block or out of it, and a TLB miss after a branch within the block,
+// cost the budget and the instruction count only what retired.
+func TestSuperblockCharge(t *testing.T) {
+	le := binary.LittleEndian
+	const va, data = 0x400000, 0x600000
+	const nop, svc = 0xd503201f, 0xd4000001
+	code := []uint32{
+		0xb4000060, // 0: cbz x0, 3
+		nop,        // 1
+		nop,        // 2
+		0xf9400041, // 3: ldr x1, [x2] (a TLB miss the first time)
+		0xb50000a0, // 4: cbnz x0, 9
+		nop,        // 5
+		0xb4000200, // 6: cbz x0, 22 (out of the block: past its end)
+		nop,        // 7
+		svc,        // 8
+		nop,        // 9
+		svc,        // 10
+	}
+	for len(code) < 22 {
+		code = append(code, nop)
+	}
+	code = append(code, nop, svc) // 22, 23
+	for _, c := range []struct {
+		x0      uint64
+		retired uint64
+	}{
+		{0, 7}, // 0 3 4 5 6 22 23
+		{1, 7}, // 0 1 2 3 4 9 10
+	} {
+		m := newMachine(t)
+		p, d := m.page(), m.page()
+		m.put(p, code...)
+		m.mapPage(va, p, pteR|pteX)
+		m.mapPage(data, d, pteR|pteW)
+		for k := range code {
+			m.hot(va + 4*uint64(k)) // wherever a branch or a TLB miss goes on
+		}
+		le.PutUint64(m.mem[testRegs:], c.x0)
+		le.PutUint64(m.mem[testRegs+16:], data)
+		if ev := m.run(va); ev != evSyscall {
+			t.Fatalf("x0 %d: event %d", c.x0, ev)
+		}
+		n, left := le.Uint64(m.mem[testCPU+cpuICount:]), le.Uint64(m.mem[testCPU+cpuBudget:])
+		if n != c.retired || left != 1<<40-c.retired {
+			t.Errorf("x0 %d: instructions %d, budget left %d; want %d, %d", c.x0, n, left, c.retired, uint64(1<<40)-c.retired)
+		}
+		if st := m.cpu.Stats(); st.Misses == 0 || st.Kwemu != 0 {
+			t.Errorf("x0 %d: %d TLB misses, %d kwemu instructions; want some, none", c.x0, st.Misses, st.Kwemu)
+		}
+	}
+}
+
+// Loads and stores through a register with a page cache (x19) find
+// their page there once it is filled, take the TLB's for a store after
+// a load filled it (not writable) and for an address not aligned, read
+// a page mapped anew after FlushRange (not the cache's old one), and an
+// address no page holds (-1) is a fault, not a hit of an empty cache.
+func TestPageCache(t *testing.T) {
+	le := binary.LittleEndian
+	const va, data = 0x400000, 0x600000
+	m := newMachine(t)
+	code, d1, d2 := m.page(), m.page(), m.page()
+	m.put(code,
+		0xf9400261, // ldr x1, [x19]
+		0xf9000661, // str x1, [x19, #8]
+		0xf9400662, // ldr x2, [x19, #8]
+		0xf8403263, // ldur x3, [x19, #3]
+		0xd4000001, // svc #0
+		0xf9400264, // ldr x4, [x19]
+		0xd4000001, // svc #0
+	)
+	m.mapPage(va, code, pteR|pteX)
+	m.mapPage(data, d1, pteR|pteW)
+	for k := range uint64(7) {
+		m.hot(va + 4*k)
+	}
+	copy(m.mem[d1:], []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88})
+	le.PutUint64(m.mem[d2:], 0x2222)
+	reg := func(g uint64) uint64 { return le.Uint64(m.mem[testRegs+8*g:]) }
+	le.PutUint64(m.mem[testRegs+8*19:], data)
+	for round := range 2 {
+		if ev := m.run(va); ev != evSyscall {
+			t.Fatalf("round %d: event %d", round, ev)
+		}
+		x1 := uint64(0x8877665544332211)
+		if reg(1) != x1 || le.Uint64(m.mem[d1+8:]) != x1 || reg(2) != x1 || reg(3) != le.Uint64(m.mem[d1+3:]) {
+			t.Errorf("round %d: x1 %#x, [8] %#x, x2 %#x, x3 %#x", round, reg(1), le.Uint64(m.mem[d1+8:]), reg(2), reg(3))
+		}
+	}
+	if got := m.cpu.st.pcache[pageCacheSlot[19]][0]; got&^0xfff != data || got&pageCacheValid == 0 {
+		t.Errorf("x19's page cache holds %#x; want the page %#x, valid", got, uint64(data))
+	}
+	m.mapPage(data, d2, pteR|pteW)
+	m.cpu.FlushRange(data, data+pageSize)
+	if ev := m.run(va + 20); ev != evSyscall || reg(4) != 0x2222 {
+		t.Errorf("after the page was mapped anew: event %d, x4 %#x; want %d, 0x2222", ev, reg(4), evSyscall)
+	}
+	le.PutUint64(m.mem[testRegs+8*19:], ^uint64(0))
+	le.PutUint64(m.mem[testRegs+regsPC:], va+20)
+	le.PutUint64(m.mem[testCPU+cpuBudget:], 100)
+	ev := m.cpu.Run(m.mem, testCPU, testRegs, func() uint32 { return evFault }, func() {})
+	if ev != evFault || le.Uint64(m.mem[testRegs+regsPC:]) != va+20 {
+		t.Errorf("a load at -1: event %d at %#x; want a fault at %#x", ev, le.Uint64(m.mem[testRegs+regsPC:]), uint64(va+20))
+	}
+}
+
+// A link to another page goes to the code that page holds after its
+// mapping changes: FlushRange and FlushAll undo it.
+func TestLinkToAnotherPageIsUndone(t *testing.T) {
+	le := binary.LittleEndian
+	const va = 0x400000
+	for _, flushAll := range []bool{false, true} {
+		m := newMachine(t)
+		p1, p2, p3 := m.page(), m.page(), m.page()
+		m.put(p1, 0x14000400)             // b .+0x1000 (to the next page)
+		m.put(p2, 0xd2800020, 0xd4000001) // movz x0, #1; svc #0
+		m.put(p3, 0xd2800040, 0xd4000001) // movz x0, #2; svc #0
+		m.mapPage(va, p1, pteR|pteX)
+		m.mapPage(va+pageSize, p2, pteR|pteX)
+		m.hot(va)
+		m.hot(va + pageSize)
+		for round := range 3 { // translated, then linked
+			if ev := m.run(va); ev != evSyscall || le.Uint64(m.mem[testRegs:]) != 1 {
+				t.Fatalf("flushAll %v, round %d: event %d, x0 %d", flushAll, round, ev, le.Uint64(m.mem[testRegs:]))
+			}
+		}
+		m.mapPage(va+pageSize, p3, pteR|pteX)
+		if flushAll {
+			m.cpu.FlushAll()
+		} else {
+			m.cpu.FlushRange(va+pageSize, va+2*pageSize)
+		}
+		m.hot(va + pageSize)
+		if ev := m.run(va); ev != evSyscall || le.Uint64(m.mem[testRegs:]) != 2 {
+			t.Errorf("flushAll %v: after the page was mapped anew: event %d, x0 %d; want %d, 2", flushAll, ev, le.Uint64(m.mem[testRegs:]), evSyscall)
+		}
+	}
+}
+
+// mapIn maps va to pa in the tables at root.
+func (m *machine) mapIn(root, va, pa, perm uint64) {
+	le := binary.LittleEndian
+	table := root
+	for level := 3; level > 0; level-- {
+		idx := va >> (12 + 9*uint(level)) & 511
+		e := le.Uint64(m.mem[table+idx*8:])
+		if e&pteV == 0 {
+			next := m.page()
+			e = next>>12<<10 | pteV
+			le.PutUint64(m.mem[table+idx*8:], e)
+		}
+		table = e >> 10 << 12
+	}
+	le.PutUint64(m.mem[table+(va>>12&511)*8:], pa>>12<<10|pteV|perm|pteU|pteA|pteD)
+}
+
+func (m *machine) x0() uint64 { return binary.LittleEndian.Uint64(m.mem[testRegs:]) }
+
+// A link to another page goes to that page's code after it is mapped
+// anew more than once, each time with its flush: the link made again
+// after the first is undone as well.
+func TestLinkToAnotherPageAfterTwoRemaps(t *testing.T) {
+	const va = 0x400000
+	for _, flushAll := range []bool{false, true} {
+		m := newMachine(t)
+		p1, p2, p3, p4 := m.page(), m.page(), m.page(), m.page()
+		m.put(p1, 0x14000400)
+		m.put(p2, 0xd2800020, 0xd4000001) // x0 = 1
+		m.put(p3, 0xd2800040, 0xd4000001) // x0 = 2
+		m.put(p4, 0xd2800060, 0xd4000001) // x0 = 3
+		m.mapPage(va, p1, pteR|pteX)
+		flush := func() {
+			if flushAll {
+				m.cpu.FlushAll()
+			} else {
+				m.cpu.FlushRange(va+pageSize, va+2*pageSize)
+			}
+		}
+		for i, p := range []uint64{p2, p3, p4} {
+			m.mapPage(va+pageSize, p, pteR|pteX)
+			flush()
+			m.hot(va)
+			m.hot(va + pageSize)
+			for round := range 3 {
+				ev := m.run(va)
+				if ev != evSyscall || m.x0() != uint64(i+1) {
+					t.Errorf("flushAll %v, mapping %d, round %d: event %d, x0 %d; want x0 %d", flushAll, i, round, ev, m.x0(), i+1)
+				}
+			}
+		}
+	}
+}
+
+// Two address spaces that share the linear page of the branch but map
+// different code at the target page: each runs its own after every
+// switch (FlushAll, as kw_set_pgd), not the other's through a link made
+// again since.
+func TestLinkToAnotherPageAcrossAddressSpaces(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		linksAcrossAddressSpaces(t, full)
+	}
+}
+
+// linksAcrossAddressSpaces is that test, with the stub's notes of the
+// slots it linked full before each switch (FlushAll then undoes all the
+// links to other pages) if full.
+func linksAcrossAddressSpaces(t *testing.T, full bool) {
+	const va = 0x400000
+	le := binary.LittleEndian
+	m := newMachine(t)
+	root2 := m.page()
+	p1, p2, p3 := m.page(), m.page(), m.page()
+	m.put(p1, 0x14000400)
+	m.put(p2, 0xd2800020, 0xd4000001) // x0 = 1: process A
+	m.put(p3, 0xd2800040, 0xd4000001) // x0 = 2: process B
+	m.mapIn(testRoot, va, p1, pteR|pteX)
+	m.mapIn(testRoot, va+pageSize, p2, pteR|pteX)
+	m.mapIn(root2, va, p1, pteR|pteX)
+	m.mapIn(root2, va+pageSize, p3, pteR|pteX)
+	sw := func(root uint64) {
+		le.PutUint64(m.mem[testCPU+cpuPGD:], root)
+		if full {
+			m.cpu.st.misc[miscLinked] = linkedRing
+		}
+		m.cpu.FlushAll() // kw_set_pgd
+	}
+	for k := range 4 {
+		for _, as := range []struct {
+			root uint64
+			want uint64
+		}{{testRoot, 1}, {root2, 2}} {
+			sw(as.root)
+			m.hot(va)
+			m.hot(va + pageSize)
+			for round := range 3 {
+				ev := m.run(va)
+				if ev != evSyscall || m.x0() != as.want {
+					t.Errorf("full %v, switch %d, root %#x, round %d: event %d, x0 %d; want %d", full, k, as.root, round, ev, m.x0(), as.want)
+				}
+			}
+		}
+	}
+}
+
+// Code changed more than once in the target page (dropPage, as a store
+// into it would): the link goes to the new code each time.
+func TestLinkToAnotherPageAfterTwoCodeChanges(t *testing.T) {
+	const va = 0x400000
+	m := newMachine(t)
+	p1, p2 := m.page(), m.page()
+	m.put(p1, 0x14000400)
+	m.mapPage(va, p1, pteR|pteX)
+	m.mapPage(va+pageSize, p2, pteR|pteX)
+	for i := uint32(1); i <= 3; i++ {
+		m.put(p2, 0xd2800000|i<<5, 0xd4000001) // x0 = i
+		if i > 1 {
+			m.cpu.dropPage(p2)
+		}
+		m.hot(va)
+		m.hot(va + pageSize)
+		for round := range 3 {
+			ev := m.run(va)
+			if ev != evSyscall || m.x0() != uint64(i) {
+				t.Errorf("content %d, round %d: event %d, x0 %d", i, round, ev, m.x0())
+			}
+		}
+	}
+}
+
+// An exclusive access to a page outside memory (tables kwemu would trap
+// on) is kwemu's to run, translated or not, not a fault Go raises.
+func TestExclusiveOutsideMemoryIsKwemus(t *testing.T) {
+	for _, hot := range []bool{false, true} {
+		m := newMachine(t)
+		const va, data = 0x400000, 0x600000
+		code := m.page()
+		m.put(code, 0xc85f7c01, 0xd4000001) // ldxr x1, [x0]; svc #0
+		m.mapPage(va, code, pteR|pteX)
+		m.mapPage(data, uint64(len(m.mem)), pteR|pteW) // past the end of memory
+		if hot {
+			m.hot(va)
+		}
+		le := binary.LittleEndian
+		le.PutUint64(m.mem[testRegs:], data)
+		le.PutUint64(m.mem[testRegs+regsPC:], va)
+		le.PutUint64(m.mem[testCPU+cpuBudget:], 100)
+		asked := false
+		ev := m.cpu.Run(m.mem, testCPU, testRegs, func() uint32 {
+			asked = true
+			return evSyscall
+		}, func() {})
+		if !asked || le.Uint64(m.mem[testRegs+regsPC:]) != va {
+			t.Errorf("hot %v: event %d, kwemu asked %v at %#x; want kwemu asked at %#x", hot, ev, asked, le.Uint64(m.mem[testRegs+regsPC:]), uint64(va))
+		}
 	}
 }

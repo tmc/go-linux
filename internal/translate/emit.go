@@ -1,6 +1,9 @@
 package translate
 
-import "fmt"
+import (
+	"fmt"
+	mathbits "math/bits"
+)
 
 // Host arm64 instruction encodings the translator emits. Registers are
 // numbers 0-31; 31 is SP or XZR as the instruction defines.
@@ -69,6 +72,40 @@ func (a *asm) pageOffset(d, n reg) { a.emit(0x92402c00 | uint32(n)<<5 | uint32(d
 // insertPageOffset emits BFXIL Xd, Xn, #0, #12: Xd, a page's address,
 // with Xn's offset in its page.
 func (a *asm) insertPageOffset(d, n reg) { a.emit(0xb3402c00 | uint32(n)<<5 | uint32(d)) }
+
+// andW emits AND Wd, Wn, #imm for imm = fpcrBits (five ones from bit
+// 22): the only 32-bit logical immediate the translator needs.
+func (a *asm) andW(d, n reg, imm uint32) {
+	if imm != fpcrBits {
+		panic("translate: andW of another immediate")
+	}
+	a.emit(0x12000000 | 10<<16 | 4<<10 | uint32(n)<<5 | uint32(d))
+}
+
+// andRegW emits AND Wd, Wn, Wm.
+func (a *asm) andRegW(d, n, m reg) { a.emit(0x0a000000 | uint32(m)<<16 | uint32(n)<<5 | uint32(d)) }
+
+// sturW emits STUR Wt, [Xn, #off].
+func (a *asm) sturW(t, n reg, off int64) { a.emit(ldstUnscaled(2, 0, t, n, off)) }
+
+// mrsFPCR, msrFPCR, mrsFPSR, msrFPSR emit MRS Xt, FPCR; MSR FPCR, Xt;
+// and the same of FPSR.
+func (a *asm) mrsFPCR(t reg) { a.emit(0xd53b4400 | uint32(t)) }
+func (a *asm) msrFPCR(t reg) { a.emit(0xd51b4400 | uint32(t)) }
+func (a *asm) mrsFPSR(t reg) { a.emit(0xd53b4420 | uint32(t)) }
+func (a *asm) msrFPSR(t reg) { a.emit(0xd51b4420 | uint32(t)) }
+
+// andLowBits emits AND Xd, Xn, #(1<<k - 1), k of 1 to 4: the bits an
+// access of 1<<k bytes must have clear to be aligned.
+func (a *asm) andLowBits(d, n reg, k uint32) {
+	if k < 1 || k > 4 {
+		panic("translate: andLowBits of another size")
+	}
+	a.emit(0x92400000 | (k-1)<<10 | uint32(n)<<5 | uint32(d))
+}
+
+// movn emits MOVN Xd, #imm16: ^imm16.
+func (a *asm) movn(d reg, imm uint32) { a.emit(0x92800000 | imm<<5 | uint32(d)) }
 
 // eorBit emits EOR Xd, Xn, #(1 << bit).
 func (a *asm) eorBit(d, n reg, bit uint32) {
@@ -241,4 +278,51 @@ func (a *asm) patch(i, target int) {
 		panic(fmt.Sprintf("translate: patching %#08x", w))
 	}
 	a.w[i] = w
+}
+
+// logicalImm encodes v as a logical immediate (N, immr, imms in bits 22,
+// 21-16 and 15-10); false if v is none: a rotated run of ones, repeated
+// in elements of 2 to 64 bits.
+func logicalImm(v uint64) (uint32, bool) {
+	if v == 0 || v == ^uint64(0) {
+		return 0, false
+	}
+	size := 64
+	for size > 2 {
+		half := size / 2
+		m := uint64(1)<<half - 1
+		if v&m != v>>half&m {
+			break
+		}
+		size = half
+	}
+	mask := ^uint64(0) >> (64 - size)
+	elem := v & mask
+	ones := mathbits.OnesCount64(elem)
+	run := uint64(1)<<ones - 1
+	for r := range size {
+		if (elem>>r|elem<<(size-r))&mask == run {
+			n := uint32(0)
+			if size == 64 {
+				n = 1
+			}
+			immr := uint32((size - r) % size)
+			imms := uint32(-size<<1|(ones-1)) & 0x3f
+			return n<<22 | immr<<16 | imms<<10, true
+		}
+	}
+	return 0, false
+}
+
+// andImm emits AND Xd, Xn, #v; orrImm ORR Xd, Xn, #v. v must be a
+// logical immediate.
+func (a *asm) andImm(d, n reg, v uint64) { a.logical(0x92000000, d, n, v) }
+func (a *asm) orrImm(d, n reg, v uint64) { a.logical(0xb2000000, d, n, v) }
+
+func (a *asm) logical(op uint32, d, n reg, v uint64) {
+	f, ok := logicalImm(v)
+	if !ok {
+		panic(fmt.Sprintf("translate: %#x is no logical immediate", v))
+	}
+	a.emit(op | f | uint32(n)<<5 | uint32(d))
 }
