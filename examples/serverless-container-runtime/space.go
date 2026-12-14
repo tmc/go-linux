@@ -193,12 +193,11 @@ func (s *space) ensureDataHostDirLocked() (*linux.HostDir, error) {
 		return s.dataHostDir, nil
 	}
 	dir := s.dataHostPath()
-	if err := os.MkdirAll(dir, 0o777); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create /data host dir: %w", err)
 	}
-	// Ensure unprivileged numeric guest UIDs can write through the 9P mount.
 	if goruntime.GOOS != "windows" {
-		if err := os.Chmod(dir, 0o777); err != nil {
+		if err := os.Chmod(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("chmod /data host dir: %w", err)
 		}
 	}
@@ -442,7 +441,16 @@ func (s *space) wakePoolLocked(ctx context.Context) (*machinePool, string, error
 	if err == nil {
 		pool, poolErr := newMachinePool(snap, s.rt.spaceConfig(s, false), s.rt.opts.PoolSize, s.rt.opts.MaxConcurrency)
 		if poolErr == nil {
-			return pool, fromSnapshot, nil
+			// Verify Restore compatibility (image, network, memory limits)
+			// up front and leave one machine warm; an incompatible snapshot
+			// falls back to startFromFilesLocked instead of serving 503s.
+			pm, acqErr := pool.acquire(ctx)
+			if acqErr == nil {
+				pool.release(pm, false)
+				return pool, fromSnapshot, nil
+			}
+			pool.close()
+			poolErr = acqErr
 		}
 		err = poolErr
 	}
@@ -607,11 +615,12 @@ func (s *space) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			// Any backend error (or StepLimit exhaustion) marks the
 			// machine dirty so release rolls it back cleanly via Reset.
-			if client.Err() == nil || errors.Is(err, linux.ErrStepLimit) {
+			stepExhausted := isStepLimitError(pm.vm, s.rt.opts.StepLimit, err)
+			if client.Err() == nil || stepExhausted {
 				dirty = true
 			}
 			log.Printf("space %s: %s %s: %v", s.id, r.Method, r.URL.Path, err)
-			if errors.Is(err, linux.ErrStepLimit) {
+			if stepExhausted {
 				http.Error(w, "the app exceeded its CPU step limit", http.StatusGatewayTimeout)
 				return
 			}
@@ -622,6 +631,28 @@ func (s *space) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("space %s: no write deadline: %v", s.id, err)
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+// isStepLimitError reports whether err (or the machine's stopped state
+// when StepLimit is configured) indicates CPU step-limit exhaustion.
+// Probing Dial when the proxy saw a mid-request disconnect (e.g. io.EOF)
+// observes vm.stopped() -> linux.ErrStepLimit without racing on vm.Steps()
+// while the guest kernel is still running.
+func isStepLimitError(vm *linux.Machine, limit uint64, err error) bool {
+	if errors.Is(err, linux.ErrStepLimit) {
+		return true
+	}
+	if limit == 0 {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	conn, probeErr := vm.Dial(probeCtx, "tcp", appAddress)
+	if conn != nil {
+		_ = conn.Close()
+		return false
+	}
+	return errors.Is(probeErr, linux.ErrStepLimit)
 }
 
 // deploy builds p (with changes) in a fresh build machine mounting the
@@ -708,6 +739,7 @@ func (s *space) deployOnce(ctx context.Context, p program, changes []string, loc
 	}
 	pool, err := newMachinePool(snap, s.rt.spaceConfig(s, false), s.rt.opts.PoolSize, s.rt.opts.MaxConcurrency)
 	if err != nil {
+		s.detachLocked()
 		return false, err
 	}
 	s.detachLocked()

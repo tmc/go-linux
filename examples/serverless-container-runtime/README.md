@@ -57,9 +57,10 @@ Compared to the initial single-VM snapshot-per-write design (PR #20), v2 adds:
   machines in place via `Machine.Reset()` (reusing the `BasicBlockJIT` arena
   and `T0` slots) instead of cold-restoring from disk on every wake or error.
 - **Multi-tenant isolation and resource bounds:**
-  - **Numeric `UID:GID` execution.** Each app runs as a deterministic
-    unprivileged numeric `UID:GID` in `[10000, 60000)` without needing
-    `/etc/passwd` or `/etc/group`, with `FS.Chown` granting ownership of `/data`.
+  - **Numeric `UID:GID` execution.** Each app runs as an unprivileged
+    numeric `UID:GID` (`1000:1000`, matching go-linux's 9P `DefaultOwner`)
+    without needing `/etc/passwd` or `/etc/group`, with `<space>/data`
+    restricted to `0700` on the host.
   - **Per-request CPU step budget (`-step-limit`).** Uses `linux.Limits.StepLimit`
     so runaway guest loops abort cleanly with `ErrStepLimit` and trigger a clean
     `Machine.Reset()`.
@@ -108,7 +109,7 @@ Warm `PrepareCoW` + `Machine.Reset()` cycle vs cold `Restore` (`BenchmarkV2CoWRe
 | `CoW_Reset-16` | `3.97 ms` | `20,953 B` | `372` |
 | `Cold_Restore-16` | `15.18 ms` | `7,640,726 B` | `23,040` |
 
-`PrepareCoW` + `Reset()` is **3.8× faster** and performs **365× fewer allocations** than cold restore.
+`PrepareCoW` + `Reset()` is **3.8× faster**, allocates **365× fewer bytes** (`B/op`), and performs **62× fewer allocations** (`allocs/op`) than cold restore.
 
 Baseline Next.js lifecycle timings (Apple M5, `darwin/arm64`, `BasicBlockJIT`):
 
@@ -145,7 +146,7 @@ diagnostic to the conversation and asks the model to fix `app/page.jsx` (up to
 | --- | --- |
 | `main.go` | `fetch-model` and `serve` CLI commands and flag wiring |
 | `toolchain.go` | One-time `npm install` of Next.js and React for all apps |
-| `runtime.go` | On-disk spaces, runtime options, deterministic numeric `UID:GID`, idle reaping |
+| `runtime.go` | On-disk spaces, runtime options, unprivileged numeric `UID:GID`, egress validation, idle reaping |
 | `pool.go` | Immutable `PrepareCoW` snapshot + warm `Machine.Reset()` concurrency pool |
 | `space.go` | Per-app lifecycle: externalized `/data` `HostDir`, proxy, deploy on fork |
 | `app.go` | Building, starting, and probing an app in a machine |

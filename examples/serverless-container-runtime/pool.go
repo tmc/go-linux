@@ -71,6 +71,8 @@ type machinePool struct {
 
 	// sem bounds the number of concurrently checked-out machines.
 	sem chan struct{}
+	// closedCh is closed by close() to immediately unblock waiters in acquire.
+	closedCh chan struct{}
 
 	mu       sync.Mutex
 	idle     []*pooledMachine
@@ -104,6 +106,7 @@ func newMachinePool(snap *linux.Snapshot, cfg linux.Config, poolSize, maxConcurr
 		poolSize:       poolSize,
 		maxConcurrency: maxConcurrency,
 		sem:            make(chan struct{}, maxConcurrency),
+		closedCh:       make(chan struct{}),
 		idle:           make([]*pooledMachine, 0, poolSize),
 	}, nil
 }
@@ -113,6 +116,13 @@ func newMachinePool(snap *linux.Snapshot, cfg linux.Config, poolSize, maxConcurr
 // maxConcurrency machines are already checked out, respecting ctx.
 func (p *machinePool) acquire(ctx context.Context) (*pooledMachine, error) {
 	select {
+	case <-p.closedCh:
+		return nil, errPoolClosed
+	default:
+	}
+	select {
+	case <-p.closedCh:
+		return nil, errPoolClosed
 	case p.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -145,6 +155,19 @@ func (p *machinePool) acquire(ctx context.Context) (*pooledMachine, error) {
 		<-p.sem
 		return nil, fmt.Errorf("pool: restore CoW machine: %w", err)
 	}
+	p.mu.Lock()
+	closed := p.closed
+	if closed {
+		p.inUse--
+	}
+	p.mu.Unlock()
+	if closed {
+		if closeErr := vm.Close(); closeErr != nil {
+			log.Printf("pool: closing machine restored after close: %v", closeErr)
+		}
+		<-p.sem
+		return nil, errPoolClosed
+	}
 	return newPooledMachine(vm), nil
 }
 
@@ -158,10 +181,14 @@ func (p *machinePool) release(pm *pooledMachine, dirty bool) {
 	if pm == nil {
 		return
 	}
-	defer func() { <-p.sem }()
+	defer func() {
+		p.mu.Lock()
+		p.inUse--
+		p.mu.Unlock()
+		<-p.sem
+	}()
 
 	p.mu.Lock()
-	p.inUse--
 	closed := p.closed
 	shouldKeep := !closed && len(p.idle) < p.poolSize
 	p.mu.Unlock()
@@ -192,15 +219,15 @@ func (p *machinePool) release(pm *pooledMachine, dirty bool) {
 	}
 
 	p.mu.Lock()
-	if needReset {
-		p.resets++
-	}
 	if p.closed || len(p.idle) >= p.poolSize {
 		p.mu.Unlock()
 		if err := pm.close(); err != nil {
 			log.Printf("pool: closing excess machine: %v", err)
 		}
 		return
+	}
+	if needReset {
+		p.resets++
 	}
 	p.idle = append(p.idle, pm)
 	p.mu.Unlock()
@@ -215,6 +242,7 @@ func (p *machinePool) close() {
 		return
 	}
 	p.closed = true
+	close(p.closedCh)
 	idle := p.idle
 	p.idle = nil
 	p.mu.Unlock()

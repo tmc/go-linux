@@ -6,10 +6,11 @@
 //	go run . fetch-model   # once: the coding model, from Hugging Face
 //	go run . serve         # the console at http://localhost:8080/
 //
-// The model (go-llama) runs in this process, outside every machine. The
-// apps run on go-linux, a serverless container runtime of a few hundred
-// lines: a machine per app while the app is used, a snapshot per change
-// of its data, and nothing but files while it is not used.
+// The coding model runs outside every machine, either locally via
+// go-llama or remotely through an OpenAI-compatible /chat/completions
+// API. Each active app runs on go-linux using a warm CoW machine pool
+// backed by one immutable deployment snapshot and an externalized
+// quota-bounded /data HostDir, leaving only files on disk while idle.
 package main
 
 import (

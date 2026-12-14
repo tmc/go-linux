@@ -178,39 +178,6 @@ const startScript = `rm -f /tmp/app.exit && cd /app && ` +
 // startTimeout bounds how long a server may take to take connections.
 const startTimeout = 2 * time.Minute
 
-// startApp starts the built app and waits until it takes connections.
-// A server that ends first is an *appProblem with its output.
-func startApp(ctx context.Context, vm *linux.Machine) error {
-	if err := runScript(ctx, vm, startScript); err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, startTimeout)
-	defer cancel()
-	for {
-		conn, err := vm.Dial(ctx, "tcp", appAddress)
-		if err == nil {
-			return conn.Close()
-		}
-		res, err := vm.Exec(ctx, "cat", "/tmp/app.exit")
-		if err != nil {
-			return err
-		}
-		if res.ExitCode == 0 {
-			return &appProblem{fmt.Sprintf("the server ended with exit status %s before it took connections. Its output:\n%s",
-				strings.TrimSpace(res.Stdout), appLog(ctx, vm))}
-		}
-		select {
-		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return &appProblem{fmt.Sprintf("the server did not take connections on port 3000 within %v. Its output:\n%s",
-					startTimeout, appLog(context.WithoutCancel(ctx), vm))}
-			}
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
 // appLog is the end of the server's output, which holds its errors.
 func appLog(ctx context.Context, vm *linux.Machine) string {
 	res, err := vm.Exec(ctx, "tail", "-n", "40", "/tmp/app.log")

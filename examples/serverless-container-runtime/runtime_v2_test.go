@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -260,18 +262,50 @@ func TestV2CoWPoolConcurrentFanOutAndReset(t *testing.T) {
 
 func TestV2NumericUIDGIDIsolation(t *testing.T) {
 	ctx := context.Background()
-	const uid, gid = 10001, 10001
-	userSpec := fmt.Sprintf("%d:%d", uid, gid)
 
-	// Verify spaceUIDGID produces deterministic unprivileged IDs.
+	// Verify spaceUIDGID returns unprivileged numeric 1000:1000 matching
+	// go-linux's 9P DefaultOwner.
 	u1, g1 := spaceUIDGID("ab12cd34")
-	u2, g2 := spaceUIDGID("ab12cd34")
-	if u1 != u2 || g1 != g2 || u1 < minAppUID || u1 >= minAppUID+appUIDRange {
-		t.Fatalf("spaceUIDGID = (%d, %d) / (%d, %d), want deterministic in [%d, %d)",
-			u1, g1, u2, g2, minAppUID, minAppUID+appUIDRange)
+	u2, g2 := spaceUIDGID("ef56ab78")
+	if u1 != defaultAppUID || g1 != defaultAppGID || u1 != u2 || g1 != g2 || u1 == 0 {
+		t.Fatalf("spaceUIDGID = (%d, %d) / (%d, %d), want unprivileged (%d, %d)",
+			u1, g1, u2, g2, defaultAppUID, defaultAppGID)
 	}
 
+	rt, err := openRuntimeWithOptions(t.TempDir(), nil, cpuConfig(defaultJIT), nil, runtimeOptions{
+		PoolSize:       1,
+		MaxConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("openRuntimeWithOptions: %v", err)
+	}
+	t.Cleanup(rt.Close)
+
+	s, err := rt.create("uid-gid hostdir test")
+	if err != nil {
+		t.Fatalf("create space: %v", err)
+	}
+	s.mu.Lock()
+	dataHD, err := s.ensureDataHostDirLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("ensureDataHostDirLocked: %v", err)
+	}
+
+	// Verify host <space>/data directory is restricted to 0700 (not 0777).
+	if goruntime.GOOS != "windows" {
+		info, err := os.Stat(s.dataHostPath())
+		if err != nil {
+			t.Fatalf("stat data host dir: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("host /data mode = %#o, want 0700", perm)
+		}
+	}
+
+	userSpec := s.appUser()
 	baseCfg := v2BaseConfig()
+	baseCfg.Mounts = []linux.Mount{{Path: dataDir, FS: dataHD, Uncached: true}}
 	base, err := linux.New(baseCfg)
 	if err != nil {
 		t.Fatalf("linux.New: %v", err)
@@ -279,7 +313,6 @@ func TestV2NumericUIDGIDIsolation(t *testing.T) {
 
 	// Prepare guest filesystem:
 	// - /tmp/root-secret owned by 0:0 with mode 0600
-	// - /data created and chowned to 10001:10001 with mode 0700
 	// - /etc/passwd and /etc/group removed to prove zero dependency on them
 	fsys, err := base.FS(ctx)
 	if err != nil {
@@ -291,12 +324,6 @@ func TestV2NumericUIDGIDIsolation(t *testing.T) {
 			return err
 		}
 		if err := fsys.Chown("tmp/root-secret", 0, 0); err != nil {
-			return err
-		}
-		if err := fsys.Mkdir("data", 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-			return err
-		}
-		if err := fsys.Chmod("data", 0o700); err != nil {
 			return err
 		}
 		for _, p := range []string{"etc/passwd", "etc/group"} {
@@ -311,52 +338,89 @@ func TestV2NumericUIDGIDIsolation(t *testing.T) {
 		t.Fatalf("prepare guest FS: %v", err)
 	}
 
-	// Use our production chownDataDir helper on /data.
-	if err := chownDataDir(ctx, base, uid, gid); err != nil {
-		_ = base.Close()
-		t.Fatalf("chownDataDir: %v", err)
-	}
-
 	snap, err := snapshot(ctx, base)
 	if err := errors.Join(err, base.Close()); err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
 
 	serveCfg := v2BaseConfig()
+	serveCfg.Mounts = []linux.Mount{{Path: dataDir, FS: dataHD, Uncached: true}}
 	serveCfg.Process = linux.ProcessConfig{User: userSpec}
-	vm, err := linux.Restore(snap, serveCfg)
+
+	pool, err := newMachinePool(snap, serveCfg, 1, 2)
 	if err != nil {
-		t.Fatalf("Restore as %s: %v", userSpec, err)
+		t.Fatalf("newMachinePool: %v", err)
 	}
-	defer func() {
-		if err := vm.Close(); err != nil {
-			t.Errorf("Close: %v", err)
-		}
-	}()
+	defer pool.close()
+
+	pm1, err := pool.acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire 1: %v", err)
+	}
 
 	// Verify effective UID, GID, and supplementary groups without /etc/passwd.
-	res, err := vm.Exec(ctx, "sh", "-c", "printf '%s:%s:%s' \"$(id -u)\" \"$(id -g)\" \"$(id -G)\"")
+	res, err := pm1.vm.Exec(ctx, "sh", "-c", "printf '%s:%s:%s' \"$(id -u)\" \"$(id -g)\" \"$(id -G)\"")
 	if err != nil || res.ExitCode != 0 {
+		pool.release(pm1, true)
 		t.Fatalf("id check: res=%+v err=%v", res, err)
 	}
-	wantID := fmt.Sprintf("%d:%d:%d", uid, gid, gid)
+	wantID := fmt.Sprintf("%d:%d:%d", s.appUID, s.appGID, s.appGID)
 	if res.Stdout != wantID {
+		pool.release(pm1, true)
 		t.Fatalf("id = %q, want %q", res.Stdout, wantID)
 	}
 
 	// Must NOT be able to read 0600 root file.
-	res, err = vm.Exec(ctx, "cat", "/tmp/root-secret")
+	res, err = pm1.vm.Exec(ctx, "cat", "/tmp/root-secret")
 	if err != nil {
+		pool.release(pm1, true)
 		t.Fatalf("cat /tmp/root-secret exec error: %v", err)
 	}
 	if res.ExitCode == 0 || strings.Contains(res.Stdout, "top-secret") {
+		pool.release(pm1, true)
 		t.Fatalf("unprivileged %s read root 0600 file: exit=%d stdout=%q", userSpec, res.ExitCode, res.Stdout)
 	}
 
-	// MUST be able to write and read back inside its chowned /data.
-	res, err = vm.Exec(ctx, "sh", "-c", "printf 'tenant-ok' > /data/item && cat /data/item")
-	if err != nil || res.ExitCode != 0 || res.Stdout != "tenant-ok" {
-		t.Fatalf("write/read chowned /data as %s: res=%+v err=%v", userSpec, res, err)
+	// Create 0644 and 0600 files on the real /data HostDir.
+	res, err = pm1.vm.Exec(ctx, "sh", "-c", "umask 022 && printf 'a1:' > /data/f644 && umask 077 && printf 'b1:' > /data/f600")
+	if err != nil || res.ExitCode != 0 {
+		pool.release(pm1, true)
+		t.Fatalf("create /data files as %s: res=%+v err=%v", userSpec, res, err)
+	}
+	// Reset pm1 via dirty release.
+	pool.release(pm1, true)
+
+	// Re-acquire after Reset() and reopen/append to both 0644 and 0600 files.
+	pm2, err := pool.acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire 2: %v", err)
+	}
+	res, err = pm2.vm.Exec(ctx, "sh", "-c", "printf 'a2:' >> /data/f644 && printf 'b2:' >> /data/f600")
+	if err != nil || res.ExitCode != 0 {
+		pool.release(pm2, true)
+		t.Fatalf("append after Reset as %s: res=%+v err=%v", userSpec, res, err)
+	}
+
+	// Acquire a second concurrent CoW clone while pm2 is held and append again.
+	pm3, err := pool.acquire(ctx)
+	if err != nil {
+		pool.release(pm2, false)
+		t.Fatalf("acquire 3 (second clone): %v", err)
+	}
+	res, err = pm3.vm.Exec(ctx, "sh", "-c", "printf 'a3' >> /data/f644 && printf 'b3' >> /data/f600")
+	pool.release(pm3, false)
+	pool.release(pm2, false)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("append on second CoW clone as %s: res=%+v err=%v", userSpec, res, err)
+	}
+
+	got644, err := os.ReadFile(filepath.Join(s.dataHostPath(), "f644"))
+	if err != nil || string(got644) != "a1:a2:a3" {
+		t.Fatalf("host f644 = %q, err=%v; want a1:a2:a3", got644, err)
+	}
+	got600, err := os.ReadFile(filepath.Join(s.dataHostPath(), "f600"))
+	if err != nil || string(got600) != "b1:b2:b3" {
+		t.Fatalf("host f600 = %q, err=%v; want b1:b2:b3", got600, err)
 	}
 }
 
@@ -396,6 +460,12 @@ func TestV2StepLimitRecovery(t *testing.T) {
 		pool.release(pm, true)
 		t.Fatal("Steps() = 0 after hitting StepLimit")
 	}
+	// Verify mid-request disconnect (e.g. io.EOF from ReverseProxy) is
+	// recognized as StepLimit exhaustion without racing on Steps().
+	if !isStepLimitError(pm.vm, serveCfg.Limits.StepLimit, io.EOF) {
+		pool.release(pm, true)
+		t.Fatal("isStepLimitError returned false for stopped StepLimit machine on io.EOF")
+	}
 
 	// Release with dirty=true to trigger in-place Machine.Reset(snap).
 	pool.release(pm, true)
@@ -406,6 +476,10 @@ func TestV2StepLimitRecovery(t *testing.T) {
 		t.Fatalf("acquire 2: %v", err)
 	}
 	res, err := pm2.vm.Exec(ctx, "echo", "recovered")
+	if isStepLimitError(pm2.vm, serveCfg.Limits.StepLimit, io.EOF) {
+		pool.release(pm2, true)
+		t.Fatal("isStepLimitError returned true for healthy running machine")
+	}
 	pool.release(pm2, false)
 	if err != nil || res.ExitCode != 0 || res.Stdout != "recovered\n" {
 		t.Fatalf("post-recovery Exec: res=%+v err=%v, want recovered", res, err)
@@ -414,6 +488,251 @@ func TestV2StepLimitRecovery(t *testing.T) {
 	st := pool.stats()
 	if st.Resets < 1 || st.Reuses < 1 {
 		t.Fatalf("pool stats after StepLimit recovery = %+v, want Resets>=1 and Reuses>=1", st)
+	}
+}
+
+func TestV2StepLimitSequentialCleanRequests(t *testing.T) {
+	ctx := context.Background()
+	baseCfg := v2BaseConfig()
+
+	base, err := linux.New(baseCfg)
+	if err != nil {
+		t.Fatalf("linux.New: %v", err)
+	}
+	snap, err := snapshot(ctx, base)
+	if err := errors.Join(err, base.Close()); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	// Verify that repeating oneLoop on an un-reset VM hits ErrStepLimit,
+	// while running even more sequential clean (dirty=false) requests on a
+	// poolSize=1 pool succeeds because release resets whenever StepLimit > 0.
+	const (
+		stepLimit = 600_000
+		oneLoop   = "i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; echo ok"
+	)
+
+	serveCfg := v2BaseConfig()
+	serveCfg.Limits.StepLimit = stepLimit
+
+	checkVM, err := linux.Restore(snap, serveCfg)
+	if err != nil {
+		t.Fatalf("check Restore: %v", err)
+	}
+	var failAt int
+	for i := 1; i <= 20; i++ {
+		_, err = checkVM.Exec(ctx, "sh", "-c", oneLoop)
+		if errors.Is(err, linux.ErrStepLimit) {
+			failAt = i
+			break
+		}
+		if err != nil {
+			_ = checkVM.Close()
+			t.Fatalf("checkVM iter %d unexpected err: %v", i, err)
+		}
+	}
+	_ = checkVM.Close()
+	if failAt < 2 {
+		t.Fatalf("expected un-reset VM to pass >=1 iter then hit ErrStepLimit, got failAt=%d", failAt)
+	}
+
+	pool, err := newMachinePool(snap, serveCfg, 1, 1)
+	if err != nil {
+		t.Fatalf("newMachinePool: %v", err)
+	}
+	defer pool.close()
+
+	requests := failAt + 2
+	for i := range requests {
+		pm, err := pool.acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+		r, err := pm.vm.Exec(ctx, "sh", "-c", oneLoop)
+		pool.release(pm, false)
+		if err != nil || r.ExitCode != 0 || r.Stdout != "ok\n" {
+			t.Fatalf("request %d failed: res=%+v err=%v", i, r, err)
+		}
+	}
+
+	st := pool.stats()
+	if st.Resets < requests {
+		t.Fatalf("Resets = %d, want >= %d", st.Resets, requests)
+	}
+	if st.Reuses < requests-1 {
+		t.Fatalf("Reuses = %d, want >= %d", st.Reuses, requests-1)
+	}
+}
+
+func TestV2CoWPoolCloseUnblocksWaitersAndDrains(t *testing.T) {
+	ctx := context.Background()
+	cfg := v2BaseConfig()
+
+	base, err := linux.New(cfg)
+	if err != nil {
+		t.Fatalf("linux.New: %v", err)
+	}
+	snap, err := snapshot(ctx, base)
+	if err := errors.Join(err, base.Close()); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	pool, err := newMachinePool(snap, cfg, 1, 2)
+	if err != nil {
+		t.Fatalf("newMachinePool: %v", err)
+	}
+
+	// Fill maxConcurrency=2 so the next acquire blocks on p.sem.
+	pm1, err := pool.acquire(ctx)
+	if err != nil {
+		pool.close()
+		t.Fatalf("acquire 1: %v", err)
+	}
+	pm2, err := pool.acquire(ctx)
+	if err != nil {
+		pool.release(pm1, false)
+		pool.close()
+		t.Fatalf("acquire 2: %v", err)
+	}
+
+	waiterErr := make(chan error, 1)
+	go func() {
+		pm, err := pool.acquire(ctx)
+		if err == nil {
+			pool.release(pm, false)
+		}
+		waiterErr <- err
+	}()
+
+	// Give the waiter a moment to park on p.sem, then close the pool.
+	time.Sleep(25 * time.Millisecond)
+	pool.close()
+
+	select {
+	case err := <-waiterErr:
+		if !errors.Is(err, errPoolClosed) {
+			t.Fatalf("waiter error = %v, want errPoolClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		pool.release(pm1, false)
+		pool.release(pm2, false)
+		t.Fatal("waiter did not unblock after pool.close()")
+	}
+
+	if st := pool.stats(); st.InUse != 2 || st.Idle != 0 {
+		pool.release(pm1, false)
+		pool.release(pm2, false)
+		t.Fatalf("while checked out after close: stats=%+v, want InUse=2 Idle=0", st)
+	}
+
+	pool.release(pm1, false)
+	pool.release(pm2, false)
+
+	if st := pool.stats(); st.InUse != 0 || st.Idle != 0 {
+		t.Fatalf("after drain: stats=%+v, want InUse=0 Idle=0", st)
+	}
+
+	if _, err := pool.acquire(ctx); !errors.Is(err, errPoolClosed) {
+		t.Fatalf("post-close acquire err = %v, want errPoolClosed", err)
+	}
+}
+
+func TestV2EgressAllowValidation(t *testing.T) {
+	valid := []string{
+		"api.example.com",
+		"*.cdn.example.com",
+		"example.*",
+		"203.0.113.7",
+		"203.0.113.0/24",
+		"*",
+	}
+	rt, err := openRuntimeWithOptions(t.TempDir(), nil, cpuConfig(defaultJIT), nil, runtimeOptions{
+		EgressAllow: valid,
+	})
+	if err != nil {
+		t.Fatalf("valid EgressAllow rejected: %v", err)
+	}
+	rt.Close()
+
+	invalid := []string{
+		"",
+		"   ",
+		"https://api.example.com",
+		"http://api.example.com/v1",
+		"api.example.com/path",
+		"api.example.com:443",
+		"bad*host.com",
+		"*.*.example.com",
+		"a..b.com",
+		".example.com",
+		"foo bar.com",
+		"203.0.113.0/99",
+	}
+	for _, pat := range invalid {
+		t.Run(fmt.Sprintf("reject_%q", pat), func(t *testing.T) {
+			rt, err := openRuntimeWithOptions(t.TempDir(), nil, cpuConfig(defaultJIT), nil, runtimeOptions{
+				EgressAllow: []string{pat},
+			})
+			if err == nil {
+				rt.Close()
+				t.Fatalf("openRuntimeWithOptions accepted invalid egress pattern %q", pat)
+			}
+		})
+	}
+}
+
+func TestV2WakePoolRejectsIncompatibleSnapshot(t *testing.T) {
+	ctx := context.Background()
+
+	// Take a snapshot with 128 MiB RAM (incompatible with runtime's 2 GiB machineMemory).
+	baseCfg := v2BaseConfig()
+	base, err := linux.New(baseCfg)
+	if err != nil {
+		t.Fatalf("linux.New: %v", err)
+	}
+	snap, err := snapshot(ctx, base)
+	if err := errors.Join(err, base.Close()); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	rt, err := openRuntimeWithOptions(t.TempDir(), nil, cpuConfig(defaultJIT), nil, runtimeOptions{
+		PoolSize:       1,
+		MaxConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("openRuntimeWithOptions: %v", err)
+	}
+	t.Cleanup(rt.Close)
+
+	s, err := rt.create("incompatible snapshot test")
+	if err != nil {
+		t.Fatalf("create space: %v", err)
+	}
+	s.gen = 1
+	s.current.Store(&release{Program: program{"page.jsx": "export default function Page() { return null; }"}})
+	if err := os.MkdirAll(s.genDir(1), 0o755); err != nil {
+		t.Fatalf("mkdir gen-1: %v", err)
+	}
+	if _, err := writeDurably(filepath.Join(s.genDir(1), snapshotFile), func(w io.Writer) error {
+		_, err := snap.WriteTo(w)
+		return err
+	}); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+
+	// wakePoolLocked must validate Restore compatibility up front and fall
+	// back to fromFiles rather than attaching an unusable pool as fromSnapshot.
+	s.mu.Lock()
+	pool, from, err := s.wakePoolLocked(ctx)
+	s.mu.Unlock()
+	if pool != nil {
+		pool.close()
+	}
+	if from == fromSnapshot {
+		t.Fatalf("wakePoolLocked returned fromSnapshot (err=%v) for an incompatible snapshot; want fallback to fromFiles", err)
+	}
+	if from != fromFiles {
+		t.Fatalf("wakePoolLocked from = %q (err=%v), want %q fallback", from, err, fromFiles)
 	}
 }
 

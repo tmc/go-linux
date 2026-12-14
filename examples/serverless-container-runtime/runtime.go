@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io/fs"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,8 +26,8 @@ const (
 	defaultBuildCacheQuota = 128 << 20 // 128 MiB per app /app/.next/cache HostDir
 	defaultPoolSize        = 2         // warm CoW machines kept per active space
 	defaultMaxConcurrency  = 4         // max concurrent CoW machines per space
-	minAppUID              = 10000     // start of unprivileged per-app numeric UID:GID range
-	appUIDRange            = 50000     // [10000, 60000)
+	defaultAppUID          = 1000      // unprivileged numeric UID matching go-linux 9P DefaultOwner
+	defaultAppGID          = 1000      // unprivileged numeric GID matching go-linux 9P DefaultOwner
 )
 
 // runtimeOptions configures v2 resource bounds, CoW pooling, and
@@ -95,29 +95,59 @@ func parseEgressAllow(csv string) []string {
 	return out
 }
 
-// egressPolicies converts host patterns into go-linux AllowPolicy rules.
-func egressPolicies(hosts []string) []*linuxnet.AllowPolicy {
-	if len(hosts) == 0 {
+// validateEgressHost checks that host is a valid go-linux net.Allow
+// host pattern (exact domain, *.domain, domain.*, IP, CIDR, or *),
+// rejecting schemes, paths, ports, whitespace, and malformed wildcards.
+func validateEgressHost(host string) error {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	switch h {
+	case "":
+		return fmt.Errorf("egress allow: empty host pattern %q", host)
+	case "*":
 		return nil
+	}
+	if _, err := netip.ParsePrefix(h); err == nil {
+		return nil
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return nil
+	}
+	if strings.Contains(h, "://") || strings.ContainsAny(h, "/: \t\r\n") {
+		return fmt.Errorf("egress allow: invalid host pattern %q", host)
+	}
+	if rest, ok := strings.CutPrefix(h, "*."); ok {
+		h = rest
+	} else if rest, ok := strings.CutSuffix(h, ".*"); ok {
+		h = rest
+	}
+	if h == "" || strings.ContainsAny(h, "*/ ") || strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") || strings.Contains(h, "..") {
+		return fmt.Errorf("egress allow: invalid host pattern %q", host)
+	}
+	return nil
+}
+
+// egressPolicies validates and converts host patterns into go-linux
+// AllowPolicy rules.
+func egressPolicies(hosts []string) ([]*linuxnet.AllowPolicy, error) {
+	if len(hosts) == 0 {
+		return nil, nil
 	}
 	policies := make([]*linuxnet.AllowPolicy, 0, len(hosts))
 	for _, h := range hosts {
+		if err := validateEgressHost(h); err != nil {
+			return nil, err
+		}
 		policies = append(policies, linuxnet.Allow(h))
 	}
-	return policies
+	return policies, nil
 }
 
-// spaceUIDGID derives a deterministic unprivileged numeric UID and GID
-// in [10000, 60000) for a space ID, independent of /etc/passwd and
-// /etc/group.
-func spaceUIDGID(id string) (uid, gid int) {
-	if id == "" {
-		return minAppUID, minAppUID
-	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(id))
-	n := minAppUID + int(h.Sum32()%appUIDRange)
-	return n, n
+// spaceUIDGID returns the unprivileged numeric UID and GID for a space
+// (1000:1000), independent of /etc/passwd and /etc/group and matching
+// go-linux's 9P HostDir DefaultOwner so files created with 0644/0600 on
+// /data remain writable across requests and CoW clones.
+func spaceUIDGID(_ string) (uid, gid int) {
+	return defaultAppUID, defaultAppGID
 }
 
 // runtime is the serverless container runtime: the spaces, each an app
@@ -146,13 +176,17 @@ func openRuntime(dir string, image linux.Image, cpu linux.CPUConfig, toolchain *
 // resource bounds, pool sizing, and egress policy.
 func openRuntimeWithOptions(dir string, image linux.Image, cpu linux.CPUConfig, toolchain *linux.HostDir, opts runtimeOptions) (*runtime, error) {
 	opts = opts.withDefaults()
+	egressAllow, err := egressPolicies(opts.EgressAllow)
+	if err != nil {
+		return nil, err
+	}
 	rt := &runtime{
 		dir:         filepath.Join(dir, "spaces"),
 		image:       image,
 		cpu:         cpu,
 		toolchain:   toolchain,
 		opts:        opts,
-		egressAllow: egressPolicies(opts.EgressAllow),
+		egressAllow: egressAllow,
 		spaces:      map[string]*space{},
 	}
 	if err := os.MkdirAll(rt.dir, 0o755); err != nil {
@@ -361,7 +395,7 @@ func (rt *runtime) Close() {
 
 func (s *space) appUser() string {
 	if s.appUID == 0 {
-		return fmt.Sprintf("%d:%d", minAppUID, minAppUID)
+		return fmt.Sprintf("%d:%d", defaultAppUID, defaultAppGID)
 	}
 	return fmt.Sprintf("%d:%d", s.appUID, s.appGID)
 }

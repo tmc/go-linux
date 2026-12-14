@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -122,6 +123,11 @@ func (b *builder) build(ctx context.Context, job buildJob) error {
 			return ctx.Err()
 		}
 		if err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 &&
+				apiErr.StatusCode != http.StatusTooManyRequests && apiErr.StatusCode != http.StatusRequestTimeout {
+				return err
+			}
 			// A reply without a program: ask again, sampled otherwise.
 			step("The reply had no program: %v", err)
 			continue

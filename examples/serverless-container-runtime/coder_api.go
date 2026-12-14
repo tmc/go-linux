@@ -129,10 +129,12 @@ func NewAPICoder(cfg APICoderConfig) (*APICoder, error) {
 	if model == "" {
 		return nil, errors.New("api coder: model is required")
 	}
-	endpoint := strings.TrimRight(rawURL, "/")
-	if !strings.HasSuffix(endpoint, "/chat/completions") {
-		endpoint += "/chat/completions"
+	path := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(path, "/chat/completions") {
+		path += "/chat/completions"
 	}
+	u.Path = path
+	endpoint := u.String()
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: defaultAPITimeout}
@@ -228,20 +230,23 @@ func (c *APICoder) write(ctx context.Context, conversation []llama.Message, seed
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("api coder: request failed: %w", err)
+		return "", c.redactError("api coder: request failed", err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("api coder: read response: %w", err)
 	}
+	if len(body) > maxAPIResponseBytes {
+		return "", fmt.Errorf("api coder: response exceeded %d bytes", maxAPIResponseBytes)
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseAPIError(resp.StatusCode, body)
+		return "", c.parseAPIError(resp.StatusCode, body)
 	}
 
 	var parsed apiChatResponse
@@ -249,7 +254,7 @@ func (c *APICoder) write(ctx context.Context, conversation []llama.Message, seed
 		return "", fmt.Errorf("api coder: decode response: %w", err)
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return "", &APIError{StatusCode: resp.StatusCode, Message: parsed.Error.Message}
+		return "", &APIError{StatusCode: resp.StatusCode, Message: c.redact(parsed.Error.Message)}
 	}
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("api coder: response contained no choices")
@@ -271,13 +276,38 @@ func (c *APICoder) write(ctx context.Context, conversation []llama.Message, seed
 	return program, nil
 }
 
-func parseAPIError(status int, body []byte) *APIError {
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+func (c *APICoder) redact(s string) string {
+	if c.apiKey == "" || s == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, c.apiKey, "[REDACTED]")
+}
+
+func (c *APICoder) redactError(prefix string, err error) error {
+	if c.apiKey != "" && strings.Contains(err.Error(), c.apiKey) {
+		return &redactedError{
+			msg:   prefix + ": " + c.redact(err.Error()),
+			cause: err,
+		}
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
+func (c *APICoder) parseAPIError(status int, body []byte) *APIError {
 	apiErr := &APIError{StatusCode: status}
 	var env apiErrorEnvelope
 	if json.Unmarshal(body, &env) == nil && env.Error != nil && strings.TrimSpace(env.Error.Message) != "" {
-		apiErr.Message = strings.TrimSpace(env.Error.Message)
+		apiErr.Message = c.redact(strings.TrimSpace(env.Error.Message))
 	}
-	trimmed := strings.TrimSpace(string(body))
+	trimmed := c.redact(strings.TrimSpace(string(body)))
 	if len(trimmed) > maxAPIErrorBodyBytes {
 		trimmed = trimmed[:maxAPIErrorBodyBytes] + "..."
 	}

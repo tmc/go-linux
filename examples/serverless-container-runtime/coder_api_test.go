@@ -56,6 +56,16 @@ func TestCoderAPINewValidation(t *testing.T) {
 			cfg:          APICoderConfig{BaseURL: "https://proxy.example.com/v1/chat/completions", Model: "claude-sonnet"},
 			wantEndpoint: "https://proxy.example.com/v1/chat/completions",
 		},
+		{
+			name:         "base url with query string joins on path",
+			cfg:          APICoderConfig{BaseURL: "https://example.openai.azure.com/openai/deployments/gpt4?api-version=2024-06-01", Model: "gpt-4o-mini"},
+			wantEndpoint: "https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01",
+		},
+		{
+			name:         "chat completions url with query string preserved",
+			cfg:          APICoderConfig{BaseURL: "https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01", Model: "gpt-4o-mini"},
+			wantEndpoint: "https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01",
+		},
 	}
 
 	for _, tc := range tests {
@@ -632,5 +642,163 @@ func TestCoderAPIMalformedAndEmptyResponses(t *testing.T) {
 				t.Errorf("write() error = %q; want substring %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCoderAPIKeyRedaction(t *testing.T) {
+	const secret = "sk-super-secret-token-987654"
+
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+	}{
+		{
+			name:       "http 401 json envelope echoing key",
+			statusCode: http.StatusUnauthorized,
+			body:       `{"error":{"message":"invalid api key: ` + secret + `","type":"invalid_request_error"}}`,
+		},
+		{
+			name:       "http 403 plain text echoing key",
+			statusCode: http.StatusForbidden,
+			body:       "forbidden for token " + secret,
+		},
+		{
+			name:       "http 200 embedded error echoing key",
+			statusCode: http.StatusOK,
+			body:       `{"error":{"message":"revoked key ` + secret + `"}}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c, err := NewAPICoder(APICoderConfig{
+				BaseURL:    srv.URL + "/v1",
+				Model:      "test-model",
+				APIKey:     secret,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewAPICoder: %v", err)
+			}
+
+			_, err = c.write(context.Background(), []llama.Message{{Role: "user", Content: "hi"}}, 1, nil)
+			if err == nil {
+				t.Fatal("write() succeeded; want error")
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("error type = %T (%v); want *APIError", err, err)
+			}
+			for _, field := range []string{err.Error(), apiErr.Message, apiErr.Body} {
+				if strings.Contains(field, secret) {
+					t.Errorf("API key leaked in %q", field)
+				}
+			}
+			if !strings.Contains(err.Error(), "[REDACTED]") {
+				t.Errorf("error = %q; want [REDACTED]", err.Error())
+			}
+		})
+	}
+
+	t.Run("transport error redacts key and preserves cause", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return nil, errors.Join(errors.New("dial failed with "+secret), context.DeadlineExceeded)
+			}),
+		}
+		c, err := NewAPICoder(APICoderConfig{
+			BaseURL:    "https://api.example.com/v1",
+			Model:      "test-model",
+			APIKey:     secret,
+			HTTPClient: client,
+		})
+		if err != nil {
+			t.Fatalf("NewAPICoder: %v", err)
+		}
+		_, err = c.write(context.Background(), []llama.Message{{Role: "user", Content: "hi"}}, 1, nil)
+		if err == nil {
+			t.Fatal("write() succeeded; want error")
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("API key leaked in transport error: %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "[REDACTED]") {
+			t.Errorf("transport error = %q; want [REDACTED]", err.Error())
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("errors.Is(err, context.DeadlineExceeded) = false; err=%v", err)
+		}
+	})
+}
+
+func TestCoderAPIOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(strings.Repeat("x", maxAPIResponseBytes+1024)))
+	}))
+	defer srv.Close()
+
+	c, err := NewAPICoder(APICoderConfig{
+		BaseURL:    srv.URL + "/v1",
+		Model:      "test-model",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewAPICoder: %v", err)
+	}
+	_, err = c.write(context.Background(), []llama.Message{{Role: "user", Content: "hi"}}, 1, nil)
+	if err == nil {
+		t.Fatal("write() succeeded on oversized response; want error")
+	}
+	if !strings.Contains(err.Error(), "response exceeded") {
+		t.Errorf("write() error = %q; want substring %q", err.Error(), "response exceeded")
+	}
+}
+
+func TestCoderAPIBuilderFailFastOn4xx(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid api key: sk-bad-key"}}`))
+	}))
+	defer srv.Close()
+
+	c, err := NewAPICoder(APICoderConfig{
+		BaseURL:    srv.URL + "/v1",
+		Model:      "test-model",
+		APIKey:     "sk-bad-key",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewAPICoder: %v", err)
+	}
+
+	b := newBuilder(c, time.Minute)
+	s := &space{id: "test-4xx", request: "todo app"}
+	err = b.build(context.Background(), buildJob{space: s})
+	if err == nil {
+		t.Fatal("build() succeeded on HTTP 401; want error")
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("API calls = %d; want 1 (fail fast on 401)", got)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Errorf("build() error = %T (%v); want *APIError with status 401", err, err)
+	}
+	if strings.Contains(err.Error(), "sk-bad-key") {
+		t.Errorf("API key leaked in builder error: %q", err.Error())
 	}
 }
