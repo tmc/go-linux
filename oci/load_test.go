@@ -144,12 +144,14 @@ type registry struct {
 	// tags are the manifests by tag, blobs everything by digest.
 	tags  map[string][]byte
 	blobs map[string][]byte
-	// asked counts the requests by their paths.
-	asked map[string]int
+	// asked counts the requests by their paths, repositories by the
+	// repositories they name.
+	asked        map[string]int
+	repositories map[string]int
 }
 
 func serveRegistry(t *testing.T) *registry {
-	r := &registry{tags: map[string][]byte{}, blobs: map[string][]byte{}, asked: map[string]int{}}
+	r := &registry{tags: map[string][]byte{}, blobs: map[string][]byte{}, asked: map[string]int{}, repositories: map[string]int{}}
 	const token = "a-token"
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", func(w http.ResponseWriter, req *http.Request) {
@@ -176,6 +178,7 @@ func serveRegistry(t *testing.T) *registry {
 			return
 		}
 		r.asked[kind+" "+name]++
+		r.repositories[repository]++
 		content, ok := r.blobs[name]
 		if kind == "manifests" && !ok {
 			content, ok = r.tags[repository+":"+name]
@@ -242,6 +245,17 @@ func TestPullGetsAnImageFromARegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeNow(t, byDigest)
+	// A tag and a digest: the digest names the image, as with docker
+	// pull, whatever the tag, and the repository is the name before it.
+	clear(r.repositories)
+	tagged, err := oci.Pull(ctx, r.host()+"/private/app:anything@"+single.Manifest, oci.Options{CacheDir: opts.CacheDir, Username: "me", Password: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeNow(t, tagged)
+	if len(r.repositories) != 1 || r.repositories["private/app"] == 0 {
+		t.Errorf("pulled by a tag and a digest: asked the repositories %v, want private/app", r.repositories)
+	}
 	latest, err := oci.Pull(ctx, r.host()+"/private/app", oci.Options{CacheDir: opts.CacheDir, Username: "me", Password: "secret"})
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +310,9 @@ func TestPullRefusesContentThatIsNotItsDigests(t *testing.T) {
 }
 
 func TestPullRefusesWhatIsNoReference(t *testing.T) {
-	for _, ref := range []string{"", ":tag", "name@sha256:short", "has space:tag", "name:"} {
+	for _, ref := range []string{"", ":tag", "name@sha256:short", "has space:tag", "name:",
+		"name:@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"name:has space@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"} {
 		if image, err := oci.Pull(context.Background(), ref, options(t)); err == nil {
 			closeNow(t, image)
 			t.Errorf("%q: pulled", ref)

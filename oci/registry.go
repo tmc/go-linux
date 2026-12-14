@@ -43,6 +43,15 @@ func parseReference(ref string) (reference, error) {
 			return r, bad
 		}
 		name, r.tag = name[:at], name[at+1:]
+		// A tag before the digest (name:tag@digest) names nothing the
+		// digest does not: docker pull takes the image by the digest.
+		// The tag is held to what a tag of its own may be.
+		if colon := strings.LastIndexByte(name, ':'); colon > strings.LastIndexByte(name, '/') {
+			if tag := name[colon+1:]; tag == "" || strings.ContainsAny(tag, " \t\n?#") {
+				return r, bad
+			}
+			name = name[:colon]
+		}
 	} else if colon := strings.LastIndexByte(name, ':'); colon > strings.LastIndexByte(name, '/') {
 		name, r.tag = name[:colon], name[colon+1:]
 	}

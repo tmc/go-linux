@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spaces on go-linux</title>
+<style>
+:root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #3b82f6; --ok: #16a34a; --bad: #dc2626; }
+body { font-family: system-ui, sans-serif; max-width: 60em; margin: 2em auto; padding: 0 1em; line-height: 1.45; }
+h1 { margin-bottom: 0.1em; }
+.lead { color: var(--muted); margin-top: 0; }
+form.ask { display: flex; gap: 0.5em; margin: 1.5em 0; }
+form.ask textarea { flex: 1; font: inherit; padding: 0.5em; min-height: 3em; }
+button { font: inherit; padding: 0.4em 1em; cursor: pointer; }
+.summary { color: var(--muted); }
+.space { border: 1px solid var(--line); border-radius: 8px; padding: 1em; margin: 1em 0; }
+.space h2 { font-size: 1.1em; margin: 0 0 0.3em; }
+.badge { display: inline-block; font-size: 0.8em; padding: 0.1em 0.6em; border-radius: 1em; border: 1px solid var(--line); margin-right: 0.4em; }
+.badge.running { color: var(--ok); border-color: var(--ok); }
+.badge.asleep { color: var(--muted); }
+.badge.building { color: var(--accent); border-color: var(--accent); }
+.badge.failed { color: var(--bad); border-color: var(--bad); }
+.facts { font-size: 0.9em; color: var(--muted); margin: 0.5em 0; }
+.facts span { margin-right: 1.2em; }
+ol.steps { font-size: 0.9em; margin: 0.5em 0; padding-left: 1.5em; white-space: pre-wrap; }
+pre.writing { max-height: 20em; overflow: auto; font-size: 0.8em; background: #8881; padding: 0.6em; border-radius: 6px; }
+.error { color: var(--bad); white-space: pre-wrap; }
+form.change { display: flex; gap: 0.5em; margin-top: 0.6em; }
+form.change input { flex: 1; font: inherit; padding: 0.3em; }
+.changes { font-size: 0.9em; margin: 0.3em 0; }
+</style>
+</head>
+<body>
+<h1>Spaces on go-linux</h1>
+<p class="lead">Say what app you want. A model running in this process writes it with Next.js; each app is built and served in a Linux machine of its own, also in this process.
+A request that changes an app's data is saved, as a snapshot of the whole machine, before its answer leaves. An app nobody uses is shut down and wakes from its last snapshot in milliseconds.</p>
+<form class="ask" id="ask">
+  <textarea id="request" placeholder="A ToDo app: add tasks, mark them done with a checkbox, delete them." required></textarea>
+  <button>Build</button>
+</form>
+<p class="summary" id="summary"></p>
+<div id="spaces"></div>
+<script>
+const cards = new Map();
+
+async function post(url, body) {
+  try {
+    const resp = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    if (!resp.ok) {
+      const text = await resp.text();
+      let message = text;
+      try { message = JSON.parse(text).error; } catch {}
+      alert(message || resp.statusText);
+    }
+  } catch (err) {
+    alert("The console cannot be reached: " + err);
+  }
+  refresh();
+}
+
+document.getElementById("ask").onsubmit = (event) => {
+  event.preventDefault();
+  const request = document.getElementById("request");
+  post("/api/spaces", {request: request.value});
+  request.value = "";
+};
+
+function element(tag, className, parent) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function card(space) {
+  let c = cards.get(space.id);
+  if (c) return c;
+  c = {root: element("div", "space")};
+  c.title = element("h2", "", c.root);
+  c.badges = element("div", "", c.root);
+  c.link = element("a", "", element("div", "", c.root));
+  c.link.target = "_blank";
+  c.changes = element("ol", "changes", c.root);
+  c.facts = element("div", "facts", c.root);
+  c.steps = element("ol", "steps", c.root);
+  c.writing = element("pre", "writing", c.root);
+  c.error = element("div", "error", c.root);
+  c.retry = element("button", "", c.root);
+  c.retry.textContent = "Build again";
+  c.retry.onclick = () => post("/api/spaces/" + space.id + "/build", {});
+  const form = element("form", "change", c.root);
+  c.changeForm = form;
+  const input = element("input", "", form);
+  input.placeholder = "Ask for a change: \"show how many tasks are left\"";
+  input.required = true;
+  element("button", "", form).textContent = "Change";
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    post("/api/spaces/" + space.id + "/changes", {change: input.value});
+    input.value = "";
+  };
+  cards.set(space.id, c);
+  return c;
+}
+
+function badge(parent, text, kind) {
+  const b = element("span", "badge " + kind, parent);
+  b.textContent = text;
+}
+
+function render(space) {
+  const c = card(space);
+  const st = space.status;
+  c.title.textContent = space.request;
+  c.badges.innerHTML = "";
+  if (st.building) badge(c.badges, "building", "building");
+  if (st.error) badge(c.badges, "failed", "failed");
+  if (st.generation > 0) {
+    badge(c.badges, st.running ? "running" : "asleep", st.running ? "running" : "asleep");
+    badge(c.badges, "generation " + st.generation, "");
+  }
+  c.link.textContent = st.generation > 0 ? space.url : "";
+  c.link.href = space.url;
+  c.changes.innerHTML = "";
+  for (const change of space.changes || []) element("li", "", c.changes).textContent = "Changed: " + change;
+  c.facts.innerHTML = "";
+  if (st.generation > 0) {
+    const save = st.lastSave, wake = st.lastWake;
+    element("span", "", c.facts).textContent = "saves: " + st.saves + (save ?
+      " (last " + save.ms.toFixed(1) + " ms, machine paused " + save.pausedMs.toFixed(1) + " ms, " +
+      (save.bytes / 1048576).toFixed(1) + " MiB)" : "");
+    element("span", "", c.facts).textContent = "wakes: " + st.wakes + (wake ?
+      " (last " + (wake.from === "snapshot" ? "restored from its snapshot" : "booted from its files") +
+      " in " + wake.ms.toFixed(1) + " ms)" : "");
+    element("span", "", c.facts).textContent = "sleeps: " + st.sleeps;
+  }
+  c.steps.innerHTML = "";
+  for (const step of st.buildSteps || []) element("li", "", c.steps).textContent = step;
+  c.steps.style.display = st.building || st.error ? "" : "none";
+  c.writing.textContent = st.writing;
+  c.writing.style.display = st.building && st.writing ? "" : "none";
+  c.writing.scrollTop = c.writing.scrollHeight;
+  c.error.textContent = st.error || "";
+  c.retry.style.display = st.error && st.generation === 0 && !st.building ? "" : "none";
+  c.changeForm.style.display = st.generation > 0 && !st.building ? "" : "none";
+}
+
+async function refresh() {
+  let data;
+  try {
+    data = await (await fetch("/api/spaces")).json();
+  } catch {
+    document.getElementById("summary").textContent = "The console cannot be reached.";
+    return;
+  }
+  document.getElementById("summary").textContent =
+    data.spaces.length + " apps, " + data.running + " machines running now";
+  const list = document.getElementById("spaces");
+  data.spaces.forEach((space, i) => {
+    render(space);
+    // Moved only when out of place: moving a card takes the focus off
+    // the change being typed in it.
+    const root = cards.get(space.id).root;
+    if (list.children[i] !== root) list.insertBefore(root, list.children[i] || null);
+  });
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

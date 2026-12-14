@@ -1,0 +1,3 @@
+# The model (go run . fetch-model) and the apps (go run . serve)
+/models/
+/data/
