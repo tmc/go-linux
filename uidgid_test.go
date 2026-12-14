@@ -277,3 +277,55 @@ func TestFSChownLchownAndStatUIDGID(t *testing.T) {
 		t.Errorf("Lchown missing file: %v, want PathError(fs.ErrNotExist, tmp/no-such-file)", err)
 	}
 }
+
+func TestNumericUIDGIDAcrossResetAndResetWith(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		image func(t *testing.T) linux.Image
+	}{
+		{name: "base", image: func(*testing.T) linux.Image { return nil }},
+		{name: "oci", image: func(t *testing.T) linux.Image { return loadImage(t, ocitest.TestImage(t)) }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			img := tc.image(t)
+			snap := prepareNoPasswdSnapshot(t, img)
+
+			vm := restore(t, snap, linux.Config{
+				Image:   img,
+				Process: linux.ProcessConfig{User: "4567:4567"},
+			})
+			assertUIDGID(t, vm, "")
+
+			// Dirty guest state and Reset (keeping ProcessConfig.User = "4567:4567").
+			res, err := vm.Exec(ctx, "sh", "-c", "touch /tmp/dirty-before-reset")
+			if err != nil || res.ExitCode != 0 {
+				t.Fatalf("touch dirty marker: %+v, %v", res, err)
+			}
+			if err := vm.Reset(snap); err != nil {
+				t.Fatalf("Reset: %v", err)
+			}
+			if res, err := vm.Exec(ctx, "sh", "-c", "test ! -e /tmp/dirty-before-reset"); err != nil || res.ExitCode != 0 {
+				t.Fatalf("dirty marker survived Reset: %+v, %v", res, err)
+			}
+			assertUIDGID(t, vm, "")
+
+			// ResetWith default ProcessConfig and verify Cmd.User = "4567:4567".
+			if err := vm.ResetWith(snap, linux.Config{Image: img}); err != nil {
+				t.Fatalf("ResetWith(default): %v", err)
+			}
+			assertUIDGID(t, vm, "4567:4567")
+
+			// ResetWith ProcessConfig.User = "4567:4567" again and verify Exec/Command.
+			if err := vm.ResetWith(snap, linux.Config{
+				Image:   img,
+				Process: linux.ProcessConfig{User: "4567:4567"},
+			}); err != nil {
+				t.Fatalf("ResetWith(4567:4567): %v", err)
+			}
+			assertUIDGID(t, vm, "")
+		})
+	}
+}
