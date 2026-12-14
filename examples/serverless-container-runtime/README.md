@@ -1,156 +1,180 @@
 # A serverless container runtime, with Next.js apps a model builds
 
-Say what app you want. A coding model, running in this Go process,
-writes it as a Next.js page. The app is built and served in a Linux
-machine of its own, also in this process, and you try it at once. Ask
-for a change, and the model writes the app again with it, keeping the
-app's data.
+Say what app you want. A coding model writes it as a Next.js page, and the
+runtime builds and serves it in an isolated Linux machine in the same Go
+process. Ask for a change, and the model writes the app again while keeping its
+SQLite data in `/data`.
 
-All of it is one `go run`: no Docker, no daemon, no root, no Node.js on
-the host, no service to call. The model is
-[go-llama](https://github.com/goccy/go-llama) (llama.cpp translated to
-Go); the machines are go-linux's.
+All of it is one `go run`: no Docker, no daemon, no root, no Node.js on the
+host. By default the model runs locally via
+[go-llama](https://github.com/goccy/go-llama) (llama.cpp translated to Go), or
+you can point the runtime at any OpenAI-compatible `/chat/completions` API
+(OpenAI, Gemini OpenAI-compat, Anthropic proxy, local Ollama, vLLM).
+
+## Quick start
+
+With the default local `go-llama` model:
 
 ```sh
 go run . fetch-model   # once: Qwen2.5-Coder-1.5B-Instruct from Hugging Face, 1.9 GB
 go run . serve         # then open http://localhost:8080/
 ```
 
-The first `serve` installs Next.js 16 and React 19 with npm, in a
-machine that may reach the npm registry and nothing else (about two
-minutes). Each app is at `http://ID.localhost:8080/`. Browsers and curl
-take any name under `localhost` to be this machine; elsewhere, send the
-name in the `Host` header.
+With an OpenAI-compatible API (no local GGUF download required):
 
-On an arm64 host (Linux or macOS) the machines run with go-linux's
-`BasicBlockJIT`, which translates the guest's code to native code:
-`next build` takes about 55 s with it and 100 s without. `-jit=false`
-turns it off.
+```sh
+# Local Ollama
+go run . serve -llm-url http://localhost:11434/v1 -llm-model qwen2.5-coder:7b
 
-## What the runtime does
+# OpenAI / Gemini OpenAI-compat / proxy (API key via -llm-key, LLM_API_KEY, or OPENAI_API_KEY)
+OPENAI_API_KEY=... go run . serve -llm-url https://api.openai.com/v1 -llm-model gpt-4o-mini
+```
 
-The runtime is a few hundred lines (`space.go`, `runtime.go`) over
-go-linux's public API.
+The first `serve` installs Next.js 16 and React 19 with npm in a machine that
+may reach the npm registry and nothing else (about two minutes). Each app is at
+`http://ID.localhost:8080/`. Browsers and curl resolve any name under
+`localhost` to this host; elsewhere, send the name in the `Host` header.
 
-- **A machine per app, only while it is used.** An app runs only when
-  someone asks for it: the request restores its machine, Next.js server
-  running, from a snapshot file (about 150 ms), and the page comes about
-  0.6 s after the request; in a browser, a first visit to a sleeping app
-  is loaded in 0.7 s. The machine is closed 5 s (`-idle`) after its last
-  request: long enough for the requests of one visit, short enough that
-  an app nobody uses holds no memory. A thousand apps that nobody uses
-  are a thousand directories on disk.
-- **Static files come from the host.** A build's `/_next/static` (its
-  JavaScript and CSS) is kept on the host with each generation and
-  served from there, as a CDN would: a page's assets neither wake the
-  app's machine nor wait for it (about 1 ms each).
-- **Every change is saved before its answer leaves.** A request whose
-  method is not one of RFC 9110's safe ones (GET, HEAD, OPTIONS, TRACE),
-  a server action's POST among them, is held until the runtime has taken
-  a snapshot of the whole machine, every process included, and written
-  it to disk with fsync, as the app's next generation: about 150 to
-  200 ms, of which the machine pauses 20 to 40 ms. A server action on a
-  sleeping app, woken, run, saved and its page shown again, takes about
-  1 s in a browser; on a running one 0.3 to 0.8 s. A machine can be
-  closed at any moment, or the process can be killed, and no answered
-  change is lost. Closing a machine for being idle saves nothing, since
-  nothing is unsaved.
-- **Next.js is mounted, not copied.** The toolchain's 340 MB of
-  `node_modules` is a directory of the host that every machine mounts
-  read-only, so it is in no snapshot: a snapshot of a running app is
-  about 170 MiB, against 750 MiB with `node_modules` in the machine.
-- **A change that is not saved is undone.** If the save fails, or the
-  app fails while it changes data, the client gets an error and the
-  machine is thrown away: the next request restores the last generation
-  saved, which does not have the change.
-- **Programs are built on a fork.** A new program is built (`next
-  build`, about a minute) and started in a new machine with the app's
-  last data, while the app runs on, and its page is asked for once, so
-  that the snapshot saved of it wakes ready to serve.
-  Only when the fork serves its page does it become the app's machine,
-  and only if no change has been saved meanwhile (otherwise it is built
-  again on a newer fork). A program that fails leaves the app as it
-  was, and its error goes back to the model to fix.
-- **Snapshots are a cache, not the only copy.** A snapshot can be
-  restored only by the kernel that wrote it, on the image it was taken
-  on. So each generation also keeps the program and a tar archive of
-  `/data`. After an upgrade of go-linux, an app whose snapshot cannot
-  be read is built and started from those files, and saved again.
-- **The apps reach nothing.** An app's machine has no network, and of
-  the host only the toolchain, read-only. The runtime reaches the app's
-  server through `vm.Dial`, with no port of the host involved.
+On an arm64 host (Linux or macOS) machines run with go-linux's `BasicBlockJIT`,
+which translates guest code to native code (`next build` takes about 55 s with
+it and 100 s without). `-jit=false` disables the JIT.
 
-Measured on an Apple M5 (macOS, arm64), `BasicBlockJIT`:
+## V2 architecture and improvements
 
-| | |
+Compared to the initial single-VM snapshot-per-write design (PR #20), v2 adds:
+
+- **Externalized quota-bounded `/data` (`HostDir` + `SetQuota`).** Each app's
+  `/data` directory is mounted as an uncached `linux.HostDir` bounded by
+  `-data-quota` (default 64 MiB; exceeding the quota returns `ENOSPC`).
+  Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) persist directly to
+  `/data` instead of pausing the VM to write a ~170 MiB full-VM snapshot on
+  every request. Generation metadata and data backups remain atomic on deploy.
+- **Immutable deployment snapshot + `PrepareCoW` + warm `Reset()` pool (`pool.go`).**
+  After warmup, the runtime captures one immutable deployment snapshot and
+  prepares it with `PrepareCoW()`. Requests are served by a warm `machinePool`
+  (`-pool-size`, default 2; `-max-concurrency`, default 4) that supports
+  concurrent CoW fan-out across cloned machines and recycles or rolls back
+  machines in place via `Machine.Reset()` (reusing the `BasicBlockJIT` arena
+  and `T0` slots) instead of cold-restoring from disk on every wake or error.
+- **Multi-tenant isolation and resource bounds:**
+  - **Numeric `UID:GID` execution.** Each app runs as a deterministic
+    unprivileged numeric `UID:GID` in `[10000, 60000)` without needing
+    `/etc/passwd` or `/etc/group`, with `FS.Chown` granting ownership of `/data`.
+  - **Per-request CPU step budget (`-step-limit`).** Uses `linux.Limits.StepLimit`
+    so runaway guest loops abort cleanly with `ErrStepLimit` and trigger a clean
+    `Machine.Reset()`.
+  - **Optional allowlisted egress (`-egress-allow`).** Apps have no network by
+    default; passing comma-separated hosts enables allowlisted egress via
+    go-linux's `net.Allow`.
+- **Incremental `.next/cache` `HostDir`.** Each app mounts a quota-bounded
+  `HostDir` at `/app/.next/cache` (`-build-cache-quota`, default 128 MiB)
+  during `next build` so repeated edits reuse the Next.js build cache.
+- **Pluggable OpenAI-compatible LLM backend (`coder_api.go`).** Uses only the
+  Go standard library (`net/http`, `encoding/json`) with zero new external
+  dependencies. Supports Bearer auth, context cancellation, structured HTTP
+  error reporting, code-fence extraction matching `coder.go`, and forwarding
+  build-failure diagnostics back to the model on retry. Falls back to local
+  `go-llama` when `-llm-url` / `LLM_BASE_URL` / `OPENAI_BASE_URL` is unset.
+- **Host-served static files & shared read-only toolchain.** `/_next/static`
+  assets are served directly from the host (~1 ms) without waking a machine,
+  and the shared 340 MB `node_modules` directory is mounted read-only.
+
+## CLI flags (`serve`)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-addr` | `127.0.0.1:8080` | Address to serve the console and apps |
+| `-data` | `data` | Directory where app state and toolchain are stored |
+| `-model` | `models/qwen2.5-coder-1.5b-instruct-q8_0.gguf` | Local GGUF model path (used when `-llm-url` is unset) |
+| `-idle` | `5s` | How long an app's machine pool stays warm after its last request |
+| `-model-idle` | `5m` | How long the local `go-llama` model stays loaded after a build |
+| `-jit` | `true` on arm64 | Enable go-linux `BasicBlockJIT` |
+| `-data-quota` | `67108864` (64 MiB) | Per-app `/data` `HostDir` quota in bytes (negative disables) |
+| `-build-cache-quota` | `134217728` (128 MiB) | Per-app `/app/.next/cache` `HostDir` quota in bytes (negative disables) |
+| `-pool-size` | `2` | Warm CoW machines kept per active app |
+| `-max-concurrency` | `4` | Maximum concurrent CoW machines per app |
+| `-step-limit` | `0` (unlimited) | Per-request guest CPU step budget (`linux.Limits.StepLimit`) |
+| `-egress-allow` | `""` (no network) | Comma-separated allowlisted egress hosts (`net.Allow`) |
+| `-llm-url` | `""` | OpenAI-compatible `/chat/completions` base URL (env: `LLM_BASE_URL`, `OPENAI_BASE_URL`) |
+| `-llm-model` | `""` | Model name for the API backend (env: `LLM_MODEL`, `OPENAI_MODEL`) |
+| `-llm-key` | `""` | Bearer API key (env: `LLM_API_KEY`, `OPENAI_API_KEY`) |
+
+## Benchmarks
+
+Warm `PrepareCoW` + `Machine.Reset()` cycle vs cold `Restore` (`BenchmarkV2CoWResetVsColdRestore`, Apple M4 Max, `darwin/arm64`):
+
+| Benchmark | Time / op | Bytes / op | Allocs / op |
+| --- | ---: | ---: | ---: |
+| `CoW_Reset-16` | `3.97 ms` | `20,953 B` | `372` |
+| `Cold_Restore-16` | `15.18 ms` | `7,640,726 B` | `23,040` |
+
+`PrepareCoW` + `Reset()` is **3.8× faster** and performs **365× fewer allocations** than cold restore.
+
+Baseline Next.js lifecycle timings (Apple M5, `darwin/arm64`, `BasicBlockJIT`):
+
+| Operation | Typical time |
 | --- | ---: |
-| npm install of the toolchain, once | about 100 s |
-| `next build` of an app | about 55 s |
-| `next start` until it takes connections | 3.5 s |
-| an app's machine restored from its snapshot file | about 150 ms |
-| a page of a sleeping app / of a running one | about 0.56 s / about 0.2 s |
-| a first visit to a sleeping app, in Chrome, until loaded | 0.67 s |
-| a static file, from the host | about 1 ms |
-| saving a change (the machine pauses 20 to 40 ms) | 150 to 200 ms |
-| a server action on a sleeping app, in Chrome, until shown | 0.96 s |
+| `npm install` of the toolchain (once) | ~100 s |
+| `next build` of an app (cold) | ~55 s |
+| `next start` until ready | ~3.5 s |
+| Static asset from host (`/_next/static`) | ~1 ms |
 
 ## What the model does
 
-The model is loaded only when an app is built or changed (about 10 s),
-and unloaded 5 minutes (`-model-idle`) after the last build: a runtime
-that builds nothing holds none of its memory, and go-llama keeps the
-loaded model as a file-backed image, from which the next load starts.
+The model writes one file, `app/page.jsx`: a Next.js 16 / React 19 server
+component that reads its data from SQLite (`node:sqlite`, `/data/app.db`) and
+mutates it in server actions (`"use server"` + `revalidatePath("/")`).
 
-`go run . fetch-model` downloads
-[Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF)
-(Apache License 2.0), quantized to 8 bits, and checks its SHA-256. It
-runs on the host, outside every machine, at about 20 tokens a second on
-an Apple M5: a page takes about a minute to write, and an app about two
-minutes to write and build.
+It is given one example page (a reading list in `coder.go`) to adapt. When a
+build or startup check fails, the builder appends the failed output and build
+diagnostic to the conversation and asks the model to fix `app/page.jsx` (up to
+3 attempts).
 
-The model writes one file, `app/page.jsx`: a server component that
-reads its data from SQLite (`node:sqlite`, `/data/app.db`) and changes
-it in server actions. It is shown one example page, a reading list,
-which it changes into the app asked for (`coder.go`). A change is asked
-as the app with every change so far as requirements, written anew from
-the example on the tables the app's database has: a model this small
-writes from an example far better than it edits a program.
-
-A model this small follows the example closely: a ToDo list and an
-expense tracker come out right, but it brings along parts of the example
-that do not belong (a "Mark read" button), an app far from the example
-(a counter, a single value) may not work, and some changes are beyond
-it. `-model` takes any other GGUF model that go-llama can load (it has
-to fit wasm32's 4 GiB); a larger one writes better apps, but slowly, as
-go-llama runs on one thread.
+- **Local `go-llama` (default):** `go run . fetch-model` downloads
+  [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF)
+  (Apache 2.0, Q8_0, SHA-256 verified). It loads lazily on first build and
+  unloads after `-model-idle`.
+- **OpenAI-compatible API (`coder_api.go`):** Set `-llm-url` and `-llm-model`
+  (or `LLM_BASE_URL` / `OPENAI_BASE_URL` and `LLM_MODEL` / `OPENAI_MODEL`).
+  Works with OpenAI, Gemini's OpenAI-compatible endpoint, Anthropic proxies,
+  Ollama, and vLLM.
 
 ## Files
 
-| | |
+| File | Purpose |
 | --- | --- |
-| `main.go` | the `fetch-model` and `serve` commands |
-| `toolchain.go` | installing Next.js and React once, for every app |
-| `runtime.go` | the spaces on disk, and putting idle machines to sleep |
-| `space.go` | one app: waking, saving each change, the proxy, deploying on a fork |
-| `app.go` | building, starting and testing an app in a machine |
-| `static.go` | a build's static files, served from the host |
-| `builder.go` | the build loop: write, try on a fork, give the failure back |
-| `coder.go` | the model, its instructions and its example page |
-| `console.go`, `console.html` | the console |
+| `main.go` | `fetch-model` and `serve` CLI commands and flag wiring |
+| `toolchain.go` | One-time `npm install` of Next.js and React for all apps |
+| `runtime.go` | On-disk spaces, runtime options, deterministic numeric `UID:GID`, idle reaping |
+| `pool.go` | Immutable `PrepareCoW` snapshot + warm `Machine.Reset()` concurrency pool |
+| `space.go` | Per-app lifecycle: externalized `/data` `HostDir`, proxy, deploy on fork |
+| `app.go` | Building, starting, and probing an app in a machine |
+| `static.go` | Serving `/_next/static` directly from the host |
+| `builder.go` | Build queue, incremental `.next/cache` mount, and retry loop |
+| `coder.go` | Local `go-llama` coder, system prompt, example page, and `codeBlock` |
+| `coder_api.go` | `Coder` interface and stdlib-only OpenAI-compatible `APICoder` backend |
+| `coder_api_test.go` | Table-driven `httptest` suite for `APICoder` |
+| `runtime_v2_test.go` | Fast real-guest (`alpine.erofs`) v2 isolation/pool tests and benchmarks |
+| `console.go`, `console.html` | Web console |
 
-`go test -timeout 30m .` runs the runtime's tests, which need no model:
-they build the example page with a JSON route in machines (in parallel,
-about six minutes) and check that every change is saved, that an app
-wakes from its snapshot and from its files, that a change that cannot
-be saved is undone, that a program that fails leaves the app as it was,
-that a change saved while a program builds is kept, that static files
-are served without waking the app, and that the apps outlive the
-process. The first run installs the toolchain into the
-user's cache directory.
+## Tests
+
+Fast v2 runtime, isolation, and API coder tests (no LLM or `npm install` needed):
+
+```sh
+go test -v -race -count=1 -run 'TestV2|TestCoderAPI' .
+go test -bench=BenchmarkV2 -benchmem -count=1 -run=^$ .
+```
+
+Full end-to-end Next.js runtime tests (downloads/installs toolchain on first run):
+
+```sh
+go test -timeout 30m .
+```
 
 ## License
 
-This example is under go-linux's MIT license. Every program built with
-go-linux carries the Linux kernel, under the GPL-2.0: see go-linux's
-README. The model, Next.js and React are not part of the example; they
-are downloaded under their own licenses.
+This example is under go-linux's MIT license. Every program built with go-linux
+carries the Linux kernel, under the GPL-2.0: see go-linux's README. The model,
+Next.js, and React are not part of the example; they are downloaded under their
+own licenses.
